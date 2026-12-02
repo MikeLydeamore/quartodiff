@@ -24,17 +24,29 @@ A simple wrapper around git and latexdiff for Quarto Latex documents.
 
 Download the `quartodiff` shell script [here](https://raw.githubusercontent.com/MikeLydeamore/quartodiff/refs/heads/main/quartodiff) and place it somewhere on your path.
 
-You will also need `latexmk` on your path, and it's relevant dependencies. `TinyTeX` can do this but sometimes it goes a bit funky.
+You need Git, Quarto, `latexdiff`, `latexmk`, and a LaTeX distribution
+with `pdflatex` on your path. Install any additional dependencies your
+document needs to render, such as R and its packages.
 
 ## Usage
 
-`quartodiff filename.qmd commit_ref`
+`quartodiff [--keep-workspace] filename.qmd commit_ref`
 
-This will spam your terminal, and then a file called `diff.pdf` should appear if everything works.
+The script compares the document at `commit_ref` (for example, `HEAD~1`,
+a branch name, or a commit hash) with the document at `HEAD`. The document
+must exist at the same path in both commits. Quote paths containing spaces.
+Each revision is rendered in a private checkout, leaving your working tree
+and Git checkout intact. Uncommitted changes are excluded.
 
-You can use relative indicators (`HEAD~1` etc) or commit hashes. Cross-branch _should_ work but I haven't tested it.
+On success the script writes `diff.pdf` in the directory where you invoked
+it. If `diff.pdf` already exists, move it somewhere else before running the
+script. When two runs target the same directory, the first to publish wins
+and the other exits with an error.
 
-Note that you will be checked out to the HEAD of your current branch.
+If a stage fails, the script reports which stage failed and exits nonzero.
+Temporary files are removed on success, failure, or interruption. Pass
+`--keep-workspace` to retain the rendered TeX, diff TeX, and logs in the
+private directory printed by the script.
 
 ## Example
 
@@ -65,8 +77,15 @@ index 8ff23cf..ccb0996 100644
 +  This is the abstract. Lorem ipsum dolor sit amet, consectetur adipiscing elit. Vestibulum augue turpis, dictum non malesuada a, volutpat eget velit. Nam placerat turpis purus, eu tristique ex tincidunt et. Mauris sed augue eget turpis ultrices tincidunt. Sed et mo in leo porta egestas. Aliquam non laoreet velit. Nunc quis ex vitae eros aliquet auctor nec ac libero. Duis laoreet sapien eu mi luctus, in bibendum leo molestie. Sed hendrerit diam diam, ac dapibus nisl volutpat vitae. Aliquam bibendum varius libero, eu efficitur justo rutrum at. Sed at tempus elit. I have added some text.
 ```
 
-You can see the code changes are in an _external_ file. This is because quartodiff checks out the entire repo, recompiles the target qmd, and then checks back out the current branch HEAD.
+The example includes a change in an external R file. Each render uses
+the version of that file from its corresponding commit.
 
 ## Example output
 
 ![](diff.png)
+
+## Tests
+
+Run `bash tests/output-contract.sh` to check failure reporting, cleanup,
+and concurrent publication. The test uses Git and substitutes for the
+rendering tools.
