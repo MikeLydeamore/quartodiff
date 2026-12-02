@@ -10,7 +10,7 @@ Download the `quartodiff` shell script
 [here](https://raw.githubusercontent.com/MikeLydeamore/quartodiff/refs/heads/main/quartodiff)
 and place it somewhere on your path.
 
-You need Git, Quarto, `latexdiff`, `latexmk`, and a LaTeX distribution
+You need Git, Quarto, Perl, `latexdiff`, `latexmk`, and a LaTeX distribution
 with `pdflatex` on your path. Install any additional dependencies your
 document needs to render, such as R and its packages.
 
@@ -33,8 +33,24 @@ and the other exits with an error.
 
 If a stage fails, the script reports which stage failed and exits nonzero.
 Temporary files are removed on success, failure, or interruption. Pass
-`--keep-workspace` to retain the rendered TeX, diff TeX, and logs in the
+`--keep-workspace` to retain the prepared TeX, staged figures, and logs in the
 private directory printed by the script.
+
+### Figures and build resources
+
+Figures referenced by literal `\includegraphics` commands in the
+document body are resolved in their own revision. An unchanged figure at
+the same path appears once. Replacements and moves appear as a red
+crossed-out old figure and a blue-framed new figure. A deletion shows
+only the crossed-out figure. Figure identity uses file contents and the
+snapshot-relative path, ignoring the creation and modification timestamps
+written by base R's PDF device.
+
+Relative, braced `\input` and `\include` files in the document body
+are resolved in each snapshot before `latexdiff` expands them. The final
+PDF uses the new revision's preamble, bibliography, classes, and styles.
+Macro-generated paths, TeX imports, and custom graphics search paths are
+outside the figure comparison.
 
 ## Example
 
@@ -77,3 +93,6 @@ the version of that file from its corresponding commit.
   concurrent publication using substitutes for the rendering tools.
 - `bash tests/snapshots.sh` checks revision selection and PDF content
   using the full rendering toolchain and `pdftotext`.
+- `bash tests/resources.sh` checks generated and tracked figures, relative
+  TeX includes, and build resources. It also requires R with `knitr` and
+  `rmarkdown`.

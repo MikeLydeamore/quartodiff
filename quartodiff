@@ -24,7 +24,7 @@ if [[ $# -lt 2 || $# -gt 3 || -z $1 ]]; then
     fail 2 "expected a Quarto document, an old Git revision, and optionally a new revision"
 fi
 
-for tool in git quarto latexdiff latexmk pdflatex; do
+for tool in git quarto latexdiff latexmk pdflatex perl; do
     command -v "$tool" >/dev/null || fail 1 "preflight: required command '$tool' is missing"
 done
 
@@ -124,8 +124,155 @@ run_stage() {
     fi
 }
 
+prepare_resources() {
+    # Keep the resource pass in the CLI so the single-file installation works.
+    perl - "$build/$figure_dir" "$workspace" "$old_dir" "$old_tex" "$new_dir" "$new_tex" <<'PERL'
+use strict;
+use warnings;
+use Cwd qw(abs_path);
+use Digest::SHA qw(sha256_hex);
+use File::Basename qw(basename dirname);
+use File::Copy qw(copy);
+use File::Spec;
+
+my ($assets, $workspace, @renders) = @ARGV;
+my $asset_dir = basename($assets);
+my %staged;
+
+sub read_file {
+    my ($path) = @_;
+    open my $file, '<:raw', $path or die "cannot read '$path': $!\n";
+    local $/;
+    return <$file> // '';
+}
+
+sub locate {
+    my ($name, $root, $dirs, @extensions) = @_;
+    for my $extension (@extensions) {
+        for my $dir (@$dirs) {
+            my $candidate = File::Spec->rel2abs("$name$extension", $dir);
+            next unless -f $candidate;
+            my $path = abs_path($candidate);
+            die "resource '$name' resolves outside '$root': $candidate\n"
+                unless defined($path) && index($path, "$root/") == 0;
+            return $path;
+        }
+    }
+    return;
+}
+
+sub graphics_path {
+    my ($name, $root, $dirs, $tex) = @_;
+    $name =~ s/^"(.*)"$/$1/;
+    die "$tex: unsupported graphics filename '$name'\n" if $name =~ /(?<!\\)#/;
+    $name =~ s/\\([_#%&])/$1/g;
+    die "$tex: unsupported graphics filename '$name'\n" if $name =~ /[\\{}]/;
+    # pdfLaTeX's standard formats for images without an explicit extension.
+    my @extensions = basename($name) =~ /\.[^.]+$/ ? ('') :
+        qw(.pdf .png .jpg .mps .jpeg .jbig2 .jb2 .PDF .PNG .JPG .JPEG);
+    my $source = locate($name, $root, $dirs, @extensions);
+    die "$tex: cannot resolve graphics file '$name' in '$root'\n" unless defined $source;
+    my $relative = File::Spec->abs2rel($source, $root);
+    my ($suffix) = $source =~ /(\.[A-Za-z0-9]+)$/;
+    die "$tex: unsupported graphics extension for '$name'\n" unless defined $suffix;
+
+    my $bytes = read_file($source);
+    if (lc($suffix) eq '.pdf') {
+        # Base R's PDF device writes these two clock-dependent fields before
+        # the page objects. Leave stream data and the staged PDF untouched.
+        $bytes =~ s{
+            \A(%PDF-[^\r\n]+\r?\n1\ 0\ obj\r?\n)
+            (/CreationDate\ \(D:)\d{14}(\)\r?\n/ModDate\ \(D:)\d{14}
+            (\)\r?\n/Title\ [^\r\n]*\r?\n/Producer\ \(R\ [^\r\n]+\)\r?\n/Creator\ \(R\)\r?\n)
+        }{$1 . $2 . '00000000000000' . $3 . '00000000000000' . $4}ex;
+    }
+    # Include the snapshot-relative path so a move is a deletion and addition.
+    my $filename = sha256_hex("$relative\0$bytes") . $suffix;
+    unless ($staged{$filename}) {
+        mkdir $assets or die "cannot create '$assets': $!\n" unless -d $assets;
+        copy($source, "$assets/$filename") or die "cannot stage '$source': $!\n";
+        $staged{$filename} = 1;
+    }
+    return "$asset_dir/$filename";
+}
+
+sub prepare_tex {
+    my ($tex, $root, $document_dir, $tex_dir, $seen, $is_new, $in_body) = @_;
+    return if $seen->{$tex}++;
+    my $original = read_file($tex);
+    my $text = $original;
+    my @figure_roots = ($document_dir, $tex_dir, $root);
+    my @include_roots = ($tex_dir, $document_dir, $root);
+
+    # Ignore comments, escaped control symbols and common verbatim forms.
+    $text =~ s{
+        %[^\r\n]* | \\verb\*?(?<delimiter>[^a-zA-Z\s]).*?\k<delimiter> |
+        \\begin\{(?<verbatim>verbatim\*?|Verbatim|BVerbatim|LVerbatim|lstlisting|minted|Highlighting)\}
+            (?s:.*?)\\end\{\k<verbatim>\} |
+        (?<body_start>\\begin\{document\}) |
+        \\includegraphics(?<star>\*?)\s*(?<options>\[[^\]]*\])?\s*\{(?<image>[^{}\r\n]+)\} |
+        (?<unsupported_graphics>\\includegraphics(?![a-zA-Z])) |
+        \\(?<command>input|include)\s*\{(?<include>[^\\{}#\r\n]+)\} |
+        \\[^a-zA-Z]
+    }{
+        my ($match, $star, $options, $image, $command, $include) =
+            ($&, @+{qw(star options image command include)});
+        if ($+{body_start}) {
+            $in_body = 1;
+            $match;
+        } elsif (!$in_body) {
+            $match; # The final build reads the new preamble as TeX.
+        } elsif (defined $image) {
+            my $path = graphics_path($image, $root, \@figure_roots, $tex);
+            # latexdiff's graphics wrappers accept one optional argument.
+            if ($star eq '*') {
+                $options = defined($options) ? '[clip,' . substr($options, 1) : '[clip]';
+            }
+            "\\includegraphics" . ($options // '') . "{$path}";
+        } elsif ($+{unsupported_graphics}) {
+            die "$tex: expected a literal filename in \\includegraphics\n";
+        } elsif (defined $include) {
+            my @extensions = $include =~ /\.[^.\/]+$/ ? ('') : ('.tex', '');
+            my $source = locate($include, $root, \@include_roots, @extensions);
+            die "$tex: cannot resolve TeX include '$include' in '$root'\n" unless defined $source;
+            prepare_tex($source, $root, $document_dir, $tex_dir, $seen, 0, 1);
+            # latexdiff flattens relative to the main rendered TeX.
+            my $path = File::Spec->abs2rel($source, $tex_dir);
+            if ($command eq 'include' && $include !~ /\.tex$/) {
+                $path =~ s/\.tex$//;
+            }
+            "\\$command" . '{' . $path . '}';
+        } else {
+            $match;
+        }
+    }gex;
+
+    if ($is_new && %staged) {
+        # The new document might have deleted its last figure and no longer
+        # load graphicx. The diff still needs it to show deletions.
+        $text =~ s/^[ \t]*\\begin\{document\}/\\RequirePackage{graphicx}\n\\providecommand{\\pandocbounded}[1]{#1}\n$&/m;
+    }
+    return if $text eq $original;
+    open my $output, '>:raw', $tex or die "cannot write '$tex': $!\n";
+    print {$output} $text or die "cannot write '$tex': $!\n";
+    close $output or die "cannot close '$tex': $!\n";
+}
+
+for my $side (qw(old new)) {
+    my ($document_dir, $tex) = splice @renders, 0, 2;
+    my %seen;
+    prepare_tex($tex, "$workspace/$side", $document_dir, dirname($tex), \%seen, $side eq 'new', 0);
+}
+PERL
+}
+
 make_diff() {
-    latexdiff --flatten "$old_tex" "$new_tex" >"$diff_tex"
+    local options=(--flatten)
+    if [[ -d "$build/$figure_dir" ]]; then
+        # Keep deleted Quarto/Pandoc wrappers as well as their graphics.
+        options+=(--graphics-markup=both --append-safecmd=centering,pandocbounded)
+    fi
+    latexdiff "${options[@]}" "$old_tex" "$new_tex" >"$diff_tex"
 }
 
 find_tex() {
@@ -163,6 +310,7 @@ new_dir="$workspace/new$document_dir"
 old_name="quartodiff-${workspace##*.}-old.tex"
 new_name="quartodiff-${workspace##*.}-new.tex"
 diff_tex="$build/diff.tex"
+figure_dir="quartodiff-${workspace##*.}-figures"
 
 cd -- "$old_dir" || fail 1 "old-render: cannot enter '$old_dir'"
 run_stage old-render quarto render "./$document" --to latex --output "$old_name"
@@ -171,9 +319,12 @@ cd -- "$new_dir" || fail 1 "new-render: cannot enter '$new_dir'"
 run_stage new-render quarto render "./$document" --to latex --output "$new_name"
 new_tex=$(find_tex "$workspace/new" "$new_name") || exit "$?"
 
+run_stage resources prepare_resources
 run_stage latexdiff make_diff
 [[ -s "$diff_tex" ]] || fail 1 "latexdiff: no TeX was produced"
-run_stage compile env "TEXINPUTS=.:${new_tex%/*}:${old_tex%/*}:$old_dir:${TEXINPUTS-}:" \
+new_inputs="$new_dir:${new_tex%/*}:$workspace/new"
+run_stage compile env "TEXINPUTS=$build:$new_inputs:${TEXINPUTS-}:" \
+    "BIBINPUTS=$new_inputs:${BIBINPUTS-}:" "BSTINPUTS=$new_inputs:${BSTINPUTS-}:" \
     latexmk -pdf -interaction=nonstopmode -halt-on-error "-outdir=$build" "$diff_tex"
 [[ -f "$build/diff.pdf" && ! -L "$build/diff.pdf" && -s "$build/diff.pdf" ]] ||
     fail 1 "compile: no non-empty diff.pdf was produced"
