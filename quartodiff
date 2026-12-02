@@ -1,21 +1,190 @@
 #!/bin/bash
 
-curcommit=$(git rev-parse --abbrev-ref HEAD)
-prevcommit=$(git rev-parse $2)
+usage() {
+    echo "Usage: quartodiff [--keep-workspace] [--] filename.qmd OLD [NEW]"
+}
 
-oldfilename="${RANDOM}.tex"
-newfilename="${RANDOM}.tex"
+fail() {
+    local status=$1
+    shift
+    printf 'quartodiff: %s\n' "$*" >&2
+    exit "$status"
+}
 
-git checkout $prevcommit
+keep_workspace=false
+case ${1-} in
+    -h|--help) usage; exit 0 ;;
+    --keep-workspace) keep_workspace=true; shift ;;
+esac
+if [[ ${1-} == -- ]]; then
+    shift
+fi
+if [[ $# -lt 2 || $# -gt 3 || -z $1 ]]; then
+    usage >&2
+    fail 2 "expected a Quarto document, an old Git revision, and optionally a new revision"
+fi
 
-quarto render $1 --to latex --output ${oldfilename}
+for tool in git quarto latexdiff latexmk pdflatex; do
+    command -v "$tool" >/dev/null || fail 1 "preflight: required command '$tool' is missing"
+done
 
-git checkout $curcommit
+caller_dir=$(pwd -P) || fail 1 "preflight: cannot resolve the current directory"
+output="$caller_dir/diff.pdf"
+if [[ -e "$output" || -L "$output" ]]; then
+    fail 1 "preflight: output already exists at '$output'"
+fi
 
-quarto render $1 --to latex --output ${newfilename}
+if source_dir=$(cd -- "$(dirname -- "$1")" 2>/dev/null && pwd -P); then
+    path="${source_dir%/}/$(basename -- "$1")"
+    repo_start=$source_dir
+else
+    case "$1" in
+        /*) path=$1 ;;
+        *) path="$caller_dir/$1" ;;
+    esac
+    repo_start=$caller_dir
+fi
+repo_root=$(git -C "$repo_start" rev-parse --show-toplevel) ||
+    fail 1 "preflight: '$1' must be in a Git working tree"
 
-latexdiff --flatten ${oldfilename} ${newfilename} > diff.tex
+normalized=
+path+=/
+while [[ -n "$path" ]]; do
+    component=${path%%/*}
+    path=${path#*/}
+    case "$component" in
+        ''|.) ;;
+        ..) normalized=${normalized%/*} ;;
+        *) normalized+="/$component" ;;
+    esac
+done
+case "$normalized" in
+    "${repo_root%/}/"*) relative_document=${normalized#"${repo_root%/}/"} ;;
+    *) fail 1 "preflight: '$1' is outside the Git working tree" ;;
+esac
+document=${relative_document##*/}
+document_dir=${normalized%/*}
+document_dir=${document_dir#"${repo_root%/}"}
 
-latexmk -pdf diff.tex && latexmk -c diff.tex
+old_commit=$(git -C "$repo_root" rev-parse --verify --end-of-options "$2^{commit}") ||
+    fail 1 "preflight: '$2' does not resolve to a commit"
+new_ref=${3-HEAD}
+new_commit=$(git -C "$repo_root" rev-parse --verify --end-of-options "$new_ref^{commit}") ||
+    fail 1 "preflight: '$new_ref' does not resolve to a commit"
+for commit in "$old_commit" "$new_commit"; do
+    [[ $(git -C "$repo_root" cat-file -t "$commit:$relative_document" 2>/dev/null) == blob ]] ||
+        fail 1 "preflight: '$relative_document' is missing from commit $commit"
+done
 
-rm diff.tex ${oldfilename} ${newfilename}
+# Git hooks can export repository-specific paths. Keep those paths out of
+# the private checkouts and any subprocesses that run inside them.
+git_local_vars=$(git -C "$repo_root" rev-parse --local-env-vars) ||
+    fail 1 "preflight: cannot determine repository-local Git variables"
+while IFS= read -r name; do
+    unset "$name"
+done <<<"$git_local_vars"
+
+cleanup() {
+    if [[ -n "$publish_dir" ]]; then
+        rm -rf -- "$publish_dir" ||
+            printf 'quartodiff: could not remove publish directory %s\n' "$publish_dir" >&2
+    fi
+    if [[ -n "$workspace" ]]; then
+        if "$keep_workspace"; then
+            printf 'quartodiff: kept workspace at %s\n' "$workspace" >&2
+        else
+            rm -rf -- "$workspace" ||
+                printf 'quartodiff: could not remove workspace %s\n' "$workspace" >&2
+        fi
+    fi
+}
+
+interrupt() {
+    if [[ -n "$stage_pid" ]]; then
+        # Stop the entire stage, including any Quarto or LaTeX subprocesses.
+        kill -TERM -- "-$stage_pid" 2>/dev/null
+        wait "$stage_pid" 2>/dev/null
+    fi
+    fail "$1" "interrupted during $stage"
+}
+
+run_stage() {
+    local log status
+    stage=$1
+    shift
+    log="$workspace/$stage.log"
+    "$@" </dev/null >"$log" 2>&1 &
+    stage_pid=$!
+    wait "$stage_pid"
+    status=$?
+    stage_pid=
+    if [[ $status -ne 0 ]]; then
+        cat "$log" >&2
+        fail "$status" "$stage failed (exit $status)"
+    fi
+}
+
+make_diff() {
+    latexdiff --flatten "$old_tex" "$new_tex" >"$diff_tex"
+}
+
+find_tex() {
+    local rendered
+    rendered=$(find "$1" -name .git -prune -o -type f -name "$2" -print) ||
+        fail 1 "$stage: could not locate rendered TeX"
+    [[ -n "$rendered" && "$rendered" != *$'\n'* && -s "$rendered" ]] ||
+        fail 1 "$stage: expected one non-empty TeX file named '$2' in '$1'"
+    printf '%s\n' "$rendered"
+}
+
+workspace=
+publish_dir=
+stage_pid=
+stage=setup
+trap cleanup EXIT
+trap 'interrupt 129' HUP
+trap 'interrupt 130' INT
+trap 'interrupt 143' TERM
+temp_dir=$(cd -- "${TMPDIR:-/tmp}" && pwd -P) ||
+    fail 1 "setup: cannot resolve the temporary directory"
+workspace=$(mktemp -d "$temp_dir/quartodiff.XXXXXXXX") ||
+    fail 1 "setup: cannot create a private workspace in '$temp_dir'"
+build="$workspace/build"
+mkdir -- "$build" || fail 1 "setup: cannot create the build directory"
+
+# Each background stage gets its own process group for signal handling.
+set -m
+run_stage clone git clone --quiet --no-checkout -- "$repo_root" "$workspace/new"
+run_stage old-checkout git -C "$workspace/new" -c core.hooksPath=/dev/null worktree add --quiet --detach "$workspace/old" "$old_commit"
+run_stage new-checkout git -C "$workspace/new" -c core.hooksPath=/dev/null checkout --quiet --detach "$new_commit"
+
+old_dir="$workspace/old$document_dir"
+new_dir="$workspace/new$document_dir"
+old_name="quartodiff-${workspace##*.}-old.tex"
+new_name="quartodiff-${workspace##*.}-new.tex"
+diff_tex="$build/diff.tex"
+
+cd -- "$old_dir" || fail 1 "old-render: cannot enter '$old_dir'"
+run_stage old-render quarto render "./$document" --to latex --output "$old_name"
+old_tex=$(find_tex "$workspace/old" "$old_name") || exit "$?"
+cd -- "$new_dir" || fail 1 "new-render: cannot enter '$new_dir'"
+run_stage new-render quarto render "./$document" --to latex --output "$new_name"
+new_tex=$(find_tex "$workspace/new" "$new_name") || exit "$?"
+
+run_stage latexdiff make_diff
+[[ -s "$diff_tex" ]] || fail 1 "latexdiff: no TeX was produced"
+run_stage compile env "TEXINPUTS=.:${new_tex%/*}:${old_tex%/*}:$old_dir:${TEXINPUTS-}:" \
+    latexmk -pdf -interaction=nonstopmode -halt-on-error "-outdir=$build" "$diff_tex"
+[[ -f "$build/diff.pdf" && ! -L "$build/diff.pdf" && -s "$build/diff.pdf" ]] ||
+    fail 1 "compile: no non-empty diff.pdf was produced"
+
+# Link into the caller's directory atomically, even if another run has
+# published diff.pdf since preflight.
+stage=publish
+publish_dir=$(mktemp -d "$caller_dir/.quartodiff.XXXXXXXX") ||
+    fail 1 "publish: cannot create a staging directory in '$caller_dir'"
+cp -- "$build/diff.pdf" "$publish_dir/diff.pdf" ||
+    fail 1 "publish: cannot stage the completed PDF"
+ln "$publish_dir/diff.pdf" "$caller_dir/" ||
+    fail 1 "publish: cannot create '$output'; any existing output was preserved"
+printf 'quartodiff: wrote %s\n' "$output"
