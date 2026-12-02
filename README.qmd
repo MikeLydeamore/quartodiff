@@ -25,12 +25,13 @@ A simple wrapper around git and latexdiff for Quarto Latex documents.
 Download the `quartodiff` shell script [here](https://raw.githubusercontent.com/MikeLydeamore/quartodiff/refs/heads/main/quartodiff) and place it somewhere on your path.
 
 You need Git, Quarto, Perl, `latexdiff`, `latexmk`, and a LaTeX distribution
-with `pdflatex` on your path. Install any additional dependencies your
-document needs to render, such as R and its packages.
+with the engine your document uses (`pdflatex`, `lualatex`, or `xelatex`).
+Install any additional dependencies your document needs, such as R and
+its packages, BibTeX for natbib, or Biber for biblatex.
 
 ## Usage
 
-`quartodiff [--keep-workspace] filename.qmd OLD [NEW]`
+`quartodiff [--keep-workspace] [--to FORMAT] filename.qmd OLD [NEW]`
 
 Use Git revisions such as `HEAD~1`, branch names, tags, or commit hashes.
 `NEW` defaults to the commit checked out when you start the command, even
@@ -49,6 +50,27 @@ If a stage fails, the script reports which stage failed and exits nonzero.
 Temporary files are removed on success, failure, or interruption. Pass
 `--keep-workspace` to retain the prepared TeX, staged figures, and logs in the
 private directory printed by the script.
+
+### PDF format and engine
+
+quartodiff uses the PDF format configured for the document in both
+revisions, including settings inherited from a Quarto project. If either
+revision lists multiple PDF formats, pass `--to FORMAT` with the exact
+format name, such as `--to elsevier-pdf`. Both revisions must support the
+selection. If the document provides HTML and has no configured PDF
+format, quartodiff uses Quarto's built-in `pdf` format.
+
+Each snapshot is rendered using the selected format and its configured
+engine. The final build uses the new revision's engine, template and
+bibliography settings. `latexmk` runs bibliography tools as needed and
+repeats LaTeX passes to resolve citations and cross-references. The build
+fails if citations or cross-references remain unresolved.
+
+Supported formats use Quarto's LaTeX-based `pdf` format, including journal
+extensions such as `elsevier-pdf`. Unsupported PDF types such as Typst and
+Beamer, and custom build settings such as `pdf-engine-opts` or
+`latex-input-paths`, produce a format error. Both snapshots must render
+successfully before the diff is built.
 
 ### Figures and build resources
 
@@ -110,4 +132,8 @@ the version of that file from its corresponding commit.
   using the full rendering toolchain and `pdftotext`.
 - `bash tests/resources.sh` checks generated and tracked figures, relative
   TeX includes, and build resources. It also requires R with `knitr` and
+  `rmarkdown`.
+- `bash tests/formats.sh` checks explicit PDF format selection, LuaLaTeX and
+  XeLaTeX, citations and cross-references, and the Elsevier example. It uses
+  BibTeX, Biber, TeX Gyre Termes, `pdftotext`, and R with `knitr` and
   `rmarkdown`.

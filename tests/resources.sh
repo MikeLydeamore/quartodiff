@@ -22,6 +22,7 @@ EOF
 cat > docs/paper.qmd <<'EOF'
 ---
 title: Resource test
+latex-auto-install: false
 documentclass: fixture
 include-in-header:
   text: |
@@ -149,8 +150,8 @@ if "$script" docs/paper.qmd HEAD "$new_revision" > "$fixture/missing.log" 2>&1; 
     printf '%s\n' 'Expected missing old graphics to fail.' >&2
     exit 1
 fi
-grep -Fq "cannot resolve graphics file 'figures/tracked figure.pdf'" "$fixture/missing.log"
-grep -Fq 'resources failed' "$fixture/missing.log"
+grep -Fq "figures/tracked figure.pdf" "$fixture/missing.log"
+grep -Fq 'old-render failed' "$fixture/missing.log"
 [[ ! -e diff.pdf ]]
 
 # When the new render has no graphics, the deleted figure must still compile.

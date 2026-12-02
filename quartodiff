@@ -1,7 +1,7 @@
 #!/bin/bash
 
 usage() {
-    echo "Usage: quartodiff [--keep-workspace] [--] filename.qmd OLD [NEW]"
+    echo "Usage: quartodiff [--keep-workspace] [--to FORMAT] [--] filename.qmd OLD [NEW]"
 }
 
 fail() {
@@ -12,19 +12,28 @@ fail() {
 }
 
 keep_workspace=false
-case ${1-} in
-    -h|--help) usage; exit 0 ;;
-    --keep-workspace) keep_workspace=true; shift ;;
-esac
-if [[ ${1-} == -- ]]; then
-    shift
-fi
+requested_format=
+while [[ ${1-} == -* ]]; do
+    case $1 in
+        -h|--help) usage; exit 0 ;;
+        --keep-workspace) keep_workspace=true; shift ;;
+        --to)
+            [[ ${2-} =~ ^[[:alnum:]_][[:alnum:]_.-]*$ ]] ||
+                fail 2 "--to expects a Quarto format name"
+            [[ -z "$requested_format" ]] || fail 2 "--to may only be specified once"
+            requested_format=$2
+            shift 2
+            ;;
+        --) shift; break ;;
+        *) fail 2 "unknown option '$1'" ;;
+    esac
+done
 if [[ $# -lt 2 || $# -gt 3 || -z $1 ]]; then
     usage >&2
     fail 2 "expected a Quarto document, an old Git revision, and optionally a new revision"
 fi
 
-for tool in git quarto latexdiff latexmk pdflatex perl; do
+for tool in git quarto latexdiff latexmk perl; do
     command -v "$tool" >/dev/null || fail 1 "preflight: required command '$tool' is missing"
 done
 
@@ -275,13 +284,83 @@ make_diff() {
     latexdiff "${options[@]}" "$old_tex" "$new_tex" >"$diff_tex"
 }
 
-find_tex() {
-    local rendered
-    rendered=$(find "$1" -name .git -prune -o -type f -name "$2" -print) ||
-        fail 1 "$stage: could not locate rendered TeX"
-    [[ -n "$rendered" && "$rendered" != *$'\n'* && -s "$rendered" ]] ||
-        fail 1 "$stage: expected one non-empty TeX file named '$2' in '$1'"
-    printf '%s\n' "$rendered"
+select_format() {
+    perl -MJSON::PP - "$1" "$requested_format" <<'PERL'
+use strict;
+use warnings;
+
+my ($path, $requested) = @ARGV;
+open my $input, '<:raw', $path or die "cannot read Quarto inspection: $!\n";
+local $/;
+my $formats = decode_json(<$input>)->{formats};
+die "Quarto inspection returned no document formats\n"
+    unless ref($formats) eq 'HASH' && keys %$formats;
+
+my @pdf = sort grep { ($formats->{$_}{render}{'output-ext'} // '') eq 'pdf' } keys %$formats;
+my $format = $requested;
+if (!$format) {
+    die "multiple PDF formats (" . join(', ', @pdf) . "); select one with --to FORMAT\n" if @pdf > 1;
+    $format = $pdf[0] // 'pdf';
+}
+my $settings = $formats->{$format};
+if (!$settings && $format eq 'pdf' && !@pdf) {
+    # Quarto can render its built-in PDF format even when the document
+    # defaults to HTML. Read inherited PDF settings from the inspection.
+    $settings = $formats->{html};
+} elsif (!$settings) {
+    die "format '$format' is unavailable; configured formats: " . join(', ', sort keys %$formats) . "\n";
+} elsif (($settings->{identifier}{'base-format'} // '') ne 'pdf' ||
+         ($settings->{pandoc}{to} // '') ne 'pdf') {
+    die "format '$format' is unsupported; select a LaTeX-based Quarto pdf format\n";
+}
+die "cannot determine settings for the built-in PDF format; declare format: pdf\n" unless $settings;
+die "format '$format' uses an unsupported format modifier\n" unless $format =~ /\A[\w.-]+\z/a;
+
+my $pandoc = $settings->{pandoc};
+my $render = $settings->{render};
+if (my $engine = $pandoc->{'pdf-engine'}) {
+    die "format '$format' uses unsupported pdf-engine '$engine' (use pdflatex, lualatex, or xelatex)\n"
+        unless $engine =~ /\A(?:pdf|lua|xe)latex\z/;
+}
+my %unsupported = (
+    'pdf-engine-opts' => $pandoc->{'pdf-engine-opts'},
+    'pdf-engine-opt' => $pandoc->{'pdf-engine-opt'},
+    'latex-auto-mk: false' => exists($render->{'latex-auto-mk'}) && !$render->{'latex-auto-mk'},
+    'latex-output-dir' => $render->{'latex-output-dir'},
+    'latex-input-paths' => $render->{'latex-input-paths'},
+    'latex-makeindex' => ($render->{'latex-makeindex'} // 'makeindex') ne 'makeindex',
+    'latex-makeindex-opts' => $render->{'latex-makeindex-opts'},
+    'pdf-standard' => $render->{'pdf-standard'} // $settings->{metadata}{'pdf-standard'},
+);
+for my $key (sort keys %unsupported) {
+    my $value = $unsupported{$key};
+    die "format '$format' uses unsupported setting '$key'\n"
+        if ref($value) eq 'ARRAY' ? @$value : $value;
+}
+print "$format\n";
+PERL
+}
+
+render_snapshot() {
+    local root=$1 format=$2 output_name=$3
+    # Quarto PDF renders can need files beside the input or at the project
+    # root, including classes, styles and bibliography databases.
+    env "TEXINPUTS=$PWD:$root:${TEXINPUTS-}:" \
+        "BIBINPUTS=$PWD:$root:${BIBINPUTS-}:" "BSTINPUTS=$PWD:$root:${BSTINPUTS-}:" \
+        quarto render "./$document" --to "$format" --output "$output_name" \
+        -M keep-tex:true -M latex-clean:false
+}
+
+rendered_engine() {
+    local banner
+    [[ -s "$1" ]] && IFS= read -r banner <"$1" ||
+        fail 1 "$stage: could not read Quarto's TeX build log '$1'"
+    case "$banner" in
+        'This is pdfTeX,'*) printf '%s\n' -pdf ;;
+        'This is LuaHBTeX,'*|'This is LuaTeX,'*) printf '%s\n' -lualatex ;;
+        'This is XeTeX,'*) printf '%s\n' -xelatex ;;
+        *) fail 1 "$stage: unrecognised LaTeX engine in '$1'" ;;
+    esac
 }
 
 workspace=
@@ -307,25 +386,47 @@ run_stage new-checkout git -C "$workspace/new" -c core.hooksPath=/dev/null check
 
 old_dir="$workspace/old$document_dir"
 new_dir="$workspace/new$document_dir"
-old_name="quartodiff-${workspace##*.}-old.tex"
-new_name="quartodiff-${workspace##*.}-new.tex"
 diff_tex="$build/diff.tex"
 figure_dir="quartodiff-${workspace##*.}-figures"
 
+cd -- "$old_dir" || fail 1 "old-inspect: cannot enter '$old_dir'"
+run_stage old-inspect quarto inspect "./$document" "$workspace/old.json"
+run_stage old-format select_format "$workspace/old.json"
+read -r old_format <"$workspace/old-format.log" || fail 1 "old-format: no format was selected"
+cd -- "$new_dir" || fail 1 "new-inspect: cannot enter '$new_dir'"
+run_stage new-inspect quarto inspect "./$document" "$workspace/new.json"
+run_stage new-format select_format "$workspace/new.json"
+read -r new_format <"$workspace/new-format.log" || fail 1 "new-format: no format was selected"
+[[ $old_format == "$new_format" ]] ||
+    fail 1 "format: both revisions must use the same PDF format (old: $old_format, new: $new_format)"
+
+# Quarto names its retained PDF intermediate after the input and replaces
+# TeX-unsafe filename characters with hyphens.
+tex_stem=$(printf '%s' "${document%.*}" | perl -pe 's{[ <>()|:&;#?*\x27\\/]}{-}g')
+old_tex="$old_dir/$tex_stem.tex"
+new_tex="$new_dir/$tex_stem.tex"
 cd -- "$old_dir" || fail 1 "old-render: cannot enter '$old_dir'"
-run_stage old-render quarto render "./$document" --to latex --output "$old_name"
-old_tex=$(find_tex "$workspace/old" "$old_name") || exit "$?"
+[[ ! -e "$old_tex" && ! -L "$old_tex" ]] ||
+    fail 1 "old-render: TeX output would overwrite '$old_tex'"
+run_stage old-render render_snapshot "$workspace/old" "$old_format" "quartodiff-${workspace##*.}-old.pdf"
+[[ -f "$old_tex" && ! -L "$old_tex" && -s "$old_tex" ]] ||
+    fail 1 "old-render: expected retained TeX at '$old_tex'"
+
 cd -- "$new_dir" || fail 1 "new-render: cannot enter '$new_dir'"
-run_stage new-render quarto render "./$document" --to latex --output "$new_name"
-new_tex=$(find_tex "$workspace/new" "$new_name") || exit "$?"
+[[ ! -e "$new_tex" && ! -L "$new_tex" ]] ||
+    fail 1 "new-render: TeX output would overwrite '$new_tex'"
+run_stage new-render render_snapshot "$workspace/new" "$new_format" "quartodiff-${workspace##*.}-new.pdf"
+[[ -f "$new_tex" && ! -L "$new_tex" && -s "$new_tex" ]] ||
+    fail 1 "new-render: expected retained TeX at '$new_tex'"
+engine_option=$(rendered_engine "${new_tex%.tex}.log") || exit "$?"
 
 run_stage resources prepare_resources
 run_stage latexdiff make_diff
 [[ -s "$diff_tex" ]] || fail 1 "latexdiff: no TeX was produced"
-new_inputs="$new_dir:${new_tex%/*}:$workspace/new"
+new_inputs="$new_dir:$workspace/new"
 run_stage compile env "TEXINPUTS=$build:$new_inputs:${TEXINPUTS-}:" \
     "BIBINPUTS=$new_inputs:${BIBINPUTS-}:" "BSTINPUTS=$new_inputs:${BSTINPUTS-}:" \
-    latexmk -pdf -interaction=nonstopmode -halt-on-error "-outdir=$build" "$diff_tex"
+    latexmk -norc "$engine_option" -Werror -interaction=nonstopmode -halt-on-error "-outdir=$build" "$diff_tex"
 [[ -f "$build/diff.pdf" && ! -L "$build/diff.pdf" && -s "$build/diff.pdf" ]] ||
     fail 1 "compile: no non-empty diff.pdf was produced"
 
