@@ -16,13 +16,15 @@ document needs to render, such as R and its packages.
 
 ## Usage
 
-`quartodiff [--keep-workspace] filename.qmd commit_ref`
+`quartodiff [--keep-workspace] filename.qmd OLD [NEW]`
 
-The script compares the document at `commit_ref` (for example, `HEAD~1`,
-a branch name, or a commit hash) with the document at `HEAD`. The document
-must exist at the same path in both commits. Quote paths containing spaces.
-Each revision is rendered in a private checkout, leaving your working tree
-and Git checkout intact. Uncommitted changes are excluded.
+Use Git revisions such as `HEAD~1`, branch names, tags, or commit hashes.
+`NEW` defaults to the commit checked out when you start the command, even
+with detached HEAD. The document must exist at the same path in both
+commits. Quote paths containing spaces. Each revision is rendered in a
+private checkout; your working tree and index stay intact, and
+uncommitted changes are excluded. Only compare revisions you trust:
+Quarto can execute their code with your usual permissions.
 
 On success the script writes `diff.pdf` in the directory where you invoked
 it. If `diff.pdf` already exists, move it somewhere else before running the
@@ -71,6 +73,7 @@ the version of that file from its corresponding commit.
 
 ## Tests
 
-Run `bash tests/output-contract.sh` to check failure reporting, cleanup,
-and concurrent publication. The test uses Git and substitutes for the
-rendering tools.
+- `bash tests/output-contract.sh` checks failure reporting, cleanup, and
+  concurrent publication using substitutes for the rendering tools.
+- `bash tests/snapshots.sh` checks revision selection and PDF content
+  using the full rendering toolchain and `pdftotext`.

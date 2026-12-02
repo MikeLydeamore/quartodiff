@@ -9,11 +9,13 @@ trap 'rm -rf -- "$scratch"' EXIT
 scratch=$(cd "$scratch" && pwd -P)
 mkdir "$scratch/bin" "$scratch/repo with spaces"
 bin="$scratch/bin"
+export TMPDIR="$scratch/workspaces"
+mkdir "$TMPDIR"
 
 cat >"$bin/git" <<'STUB'
 #!/bin/bash
 if [[ ${1-} == -C ]]; then
-    case ${3-} in
+    case ${5-} in
         worktree) [[ ${FAIL_STAGE-} != old-checkout ]] || exit 23 ;;
         checkout) [[ ${FAIL_STAGE-} != new-checkout ]] || exit 24 ;;
     esac
@@ -99,7 +101,8 @@ assert_clean() {
     [[ ! -e diff.pdf && ! -L diff.pdf && $(cat diff.tex) == 'owned by caller' ]]
     [[ $("$REAL_GIT" rev-parse HEAD) == "$head_before" ]]
     [[ $(cat "$document") == 'uncommitted edit' ]]
-    ! compgen -G '.quartodiff.*' >/dev/null
+    ! compgen -G '.quartodiff.*' >/dev/null &&
+        [[ -z $(ls -A "$TMPDIR") ]]
 }
 
 expect_failure() {
@@ -114,14 +117,14 @@ expect_failure() {
 }
 
 expect_failure 2 'expected a Quarto document' "$script" "$document"
-expect_failure 2 'expected a Quarto document' "$script" "$document" HEAD~1 extra
+expect_failure 2 'expected a Quarto document' "$script" "$document" HEAD~1 HEAD extra
 mkdir "$scratch/incomplete-path"
 for tool in git quarto latexdiff latexmk; do
     ln -s "$bin/$tool" "$scratch/incomplete-path/$tool"
 done
 expect_failure 1 "required command 'pdflatex' is missing" \
     env PATH="$scratch/incomplete-path" "$script" "$document" HEAD~1
-expect_failure 1 'cannot read document' "$script" nonexistent.qmd HEAD~1
+expect_failure 1 'is missing from commit' "$script" nonexistent.qmd HEAD~1
 expect_failure 1 'does not resolve to a commit' "$script" "$document" invalid-ref
 expect_failure 1 'is missing from commit' "$script" diff.tex HEAD~1
 
@@ -153,9 +156,9 @@ done
 
 expect_failure 27 'File generated figure.pdf not found' \
     env FAIL_STAGE=missing-figure "$script" --keep-workspace "$document" HEAD~1
-workspace=(.quartodiff.*)
+workspace=("$TMPDIR"/quartodiff.*)
 [[ ${#workspace[@]} == 1 && -s "${workspace[0]}/build/diff.tex" && -s "${workspace[0]}/compile.log" ]]
-grep -Fq -- "kept workspace at $PWD/${workspace[0]}" "$scratch/stderr"
+grep -Fq -- "kept workspace at ${workspace[0]}" "$scratch/stderr"
 rm -r -- "${workspace[0]}"
 assert_clean
 
