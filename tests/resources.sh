@@ -125,18 +125,18 @@ if grep -Eq 'OldClass|OldStyle|OldBibliography' "$fixture/pdf.txt"; then
     printf '%s\n' 'The PDF included a build resource from the old revision.' >&2
     exit 1
 fi
-[[ $(grep -cF StableControl "$fixture/pdf.txt") == 1 ]]
-[[ $(grep -cF MovedFigure "$fixture/pdf.txt") == 2 ]]
+[[ $(grep -cF StableControl "$fixture/pdf.txt") == 1 ]] || false
+[[ $(grep -cF MovedFigure "$fixture/pdf.txt") == 2 ]] || false
 
 workspace=$(sed -n 's/^quartodiff: kept workspace at //p' "$fixture/run.log")
 figures=("$workspace"/build/*-figures/*.pdf)
-[[ ${#figures[@]} == 8 ]]
+[[ ${#figures[@]} == 8 ]] || false
 for figure in "${figures[@]}"; do
     pdftotext "$figure" "$fixture/asset.txt"
     if grep -Fq StableControl "$fixture/asset.txt"; then
         # An unchanged figure should be included once, without a change block.
         path=${figure#"$workspace/build/"}
-        [[ $(grep -Fc "$path" "$workspace/build/diff.tex") == 1 ]]
+        [[ $(grep -Fc "$path" "$workspace/build/diff.tex") == 1 ]] || false
         grep -F "$path" "$workspace/build/diff.tex" | grep -qv 'DIF'
     fi
 done
@@ -152,7 +152,7 @@ if "$script" docs/paper.qmd HEAD "$new_revision" > "$fixture/missing.log" 2>&1; 
 fi
 grep -Fq "figures/tracked figure.pdf" "$fixture/missing.log"
 grep -Fq 'old-render failed' "$fixture/missing.log"
-[[ ! -e diff.pdf ]]
+[[ ! -e diff.pdf ]] || false
 
 # When the new render has no graphics, the deleted figure must still compile.
 printf '%s\n' '![](figures/renamed.pdf)' > docs/last-figure.qmd

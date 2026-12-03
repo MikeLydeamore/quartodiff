@@ -187,10 +187,11 @@ sub graphics_path {
 
     my $bytes = read_file($source);
     if (lc($suffix) eq '.pdf') {
-        # Base R's PDF device writes these two clock-dependent fields before
-        # the page objects. Leave stream data and the staged PDF untouched.
+        # Base R's PDF device writes these two clock-dependent fields in its
+        # Info dictionary, after a binary comment line and before the page
+        # objects. Leave stream data and the staged PDF untouched.
         $bytes =~ s{
-            \A(%PDF-[^\r\n]+\r?\n1\ 0\ obj\r?\n)
+            \A(%PDF-[^\r\n]+\r?\n(?:%[^\r\n]*\r?\n)?1\ 0\ obj\r?\n(?:<<\r?\n)?)
             (/CreationDate\ \(D:)\d{14}(\)\r?\n/ModDate\ \(D:)\d{14}
             (\)\r?\n/Title\ [^\r\n]*\r?\n/Producer\ \(R\ [^\r\n]+\)\r?\n/Creator\ \(R\)\r?\n)
         }{$1 . $2 . '00000000000000' . $3 . '00000000000000' . $4}ex;

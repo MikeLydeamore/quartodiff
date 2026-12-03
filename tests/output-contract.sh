@@ -102,9 +102,9 @@ printf 'uncommitted edit\n' >"$document"
 printf 'owned by caller\n' >diff.tex
 
 assert_clean() {
-    [[ ! -e diff.pdf && ! -L diff.pdf && $(cat diff.tex) == 'owned by caller' ]]
-    [[ $("$REAL_GIT" rev-parse HEAD) == "$head_before" ]]
-    [[ $(cat "$document") == 'uncommitted edit' ]]
+    [[ ! -e diff.pdf && ! -L diff.pdf && $(cat diff.tex) == 'owned by caller' ]] || false
+    [[ $("$REAL_GIT" rev-parse HEAD) == "$head_before" ]] || false
+    [[ $(cat "$document") == 'uncommitted edit' ]] || false
     ! compgen -G '.quartodiff.*' >/dev/null &&
         ! compgen -G "$TMPDIR/quartodiff.*" >/dev/null
 }
@@ -135,11 +135,11 @@ expect_failure 1 'is missing from commit' "$script" diff.tex HEAD~1
 
 printf 'pre-existing PDF\n' >diff.pdf
 expect_failure 1 'output already exists' "$script" "$document" HEAD~1
-[[ $(cat diff.pdf) == 'pre-existing PDF' ]]
+[[ $(cat diff.pdf) == 'pre-existing PDF' ]] || false
 rm diff.pdf
 ln -s absent-target diff.pdf
 expect_failure 1 'output already exists' "$script" "$document" HEAD~1
-[[ $(readlink diff.pdf) == absent-target ]]
+[[ $(readlink diff.pdf) == absent-target ]] || false
 rm diff.pdf
 
 for test_case in \
@@ -162,13 +162,13 @@ done
 expect_failure 27 'File generated figure.pdf not found' \
     env FAIL_STAGE=missing-figure "$script" --keep-workspace "$document" HEAD~1
 workspace=("$TMPDIR"/quartodiff.*)
-[[ ${#workspace[@]} == 1 && -s "${workspace[0]}/build/diff.tex" && -s "${workspace[0]}/compile.log" ]]
+[[ ${#workspace[@]} == 1 && -s "${workspace[0]}/build/diff.tex" && -s "${workspace[0]}/compile.log" ]] || false
 grep -Fq -- "kept workspace at ${workspace[0]}" "$scratch/stderr"
 rm -r -- "${workspace[0]}"
 assert_clean
 
 GIT_DIR="$PWD/.git" GIT_WORK_TREE="$PWD" "$script" "$PWD/$document" HEAD~1
-[[ $(cat diff.pdf) == 'completed PDF' ]]
+[[ $(cat diff.pdf) == 'completed PDF' ]] || false
 rm diff.pdf
 assert_clean
 
@@ -194,7 +194,7 @@ wait_for_compilers "$scratch/interrupt" 1
 kill -TERM "$pid"
 status=0
 wait "$pid" || status=$?
-[[ $status == 143 ]]
+[[ $status == 143 ]] || false
 grep -Fq 'interrupted during compile' "$scratch/interrupted"
 assert_clean
 
@@ -213,7 +213,7 @@ case "$first_status:$second_status" in
     1:0) winner=second; grep -Fq 'publish: cannot create' "$scratch/first" ;;
     *) printf 'Unexpected concurrent exit codes %s and %s\n' "$first_status" "$second_status" >&2; exit 1 ;;
 esac
-[[ $(cat diff.pdf) == "$winner" ]]
+[[ $(cat diff.pdf) == "$winner" ]] || false
 rm diff.pdf
 assert_clean
 echo 'Output contract passed'

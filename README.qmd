@@ -126,14 +126,23 @@ the version of that file from its corresponding commit.
 
 ## Tests
 
-- `bash tests/output-contract.sh` checks failure reporting, cleanup, and
-  concurrent publication using substitutes for the rendering tools.
-- `bash tests/snapshots.sh` checks revision selection and PDF content
-  using the full rendering toolchain and `pdftotext`.
-- `bash tests/resources.sh` checks generated and tracked figures, relative
-  TeX includes, and build resources. It also requires R with `knitr` and
-  `rmarkdown`.
-- `bash tests/formats.sh` checks explicit PDF format selection, LuaLaTeX and
-  XeLaTeX, citations and cross-references, and the Elsevier example. It uses
-  BibTeX, Biber, TeX Gyre Termes, `pdftotext`, and R with `knitr` and
-  `rmarkdown`.
+Run every suite with `bash tests/run.sh`, or only the fast contract test
+with `bash tests/run.sh --contract-only`. GitHub Actions runs the contract
+test on Linux and macOS and the full suite on Linux for each pull request.
+Each suite builds disposable two-revision Git fixtures in a temporary
+directory and leaves your checkout untouched.
+
+- `tests/output-contract.sh` checks argument and revision errors, failure
+  reporting by stage, cleanup, interruption, and concurrent publication.
+  It substitutes stubs for the rendering tools, so it needs only Bash, Git,
+  and Perl.
+- `tests/snapshots.sh` checks revision selection, that the caller's HEAD,
+  index, and files are unchanged, and that `diff.tex` marks the old text as
+  a deletion and the new text as an addition. It needs Quarto, `latexdiff`,
+  `latexmk` with pdfLaTeX, and `pdftotext` (Poppler).
+- `tests/resources.sh` checks generated and tracked figures, relative TeX
+  includes, and that the class, style, and bibliography come from the new
+  revision. It also needs R with `knitr` and `rmarkdown`.
+- `tests/formats.sh` checks explicit PDF format selection, LuaLaTeX and
+  XeLaTeX, citations and cross-references, and the Elsevier example. It also
+  needs BibTeX, Biber, TeX Gyre Termes, and R with `knitr` and `rmarkdown`.

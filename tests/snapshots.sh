@@ -70,14 +70,26 @@ run_diff() {
     shift 4
     before=$(caller_state)
     : > "$RENDER_LOG"
-    "$script" "$@" > "$fixture/output" 2>&1 || { cat "$fixture/output"; exit 1; }
+    "$script" --keep-workspace "$@" > "$fixture/output" 2>&1 || { cat "$fixture/output"; exit 1; }
     pdftotext diff.pdf "$fixture/pdf-text"
     grep -Fq -- "$deleted" "$fixture/pdf-text"
     grep -Fq -- "$added" "$fixture/pdf-text"
     grep -Fq -- "Committed shared text." "$fixture/pdf-text"
-    [[ $(cat "$RENDER_LOG") == "$old"$'\n'"$new" ]]
+    [[ $(cat "$RENDER_LOG") == "$old"$'\n'"$new" ]] || false
+    # The words must be marked as a deletion and an addition, and the
+    # unchanged include must not be marked at all.
+    workspace=$(sed -n 's/^quartodiff: kept workspace at //p' "$fixture/output")
+    [[ -d $workspace ]] || false
+    grep -q "\\\\DIFdel{ *$deleted *}" "$workspace/build/diff.tex"
+    grep -q "\\\\DIFadd{ *$added *}" "$workspace/build/diff.tex"
+    if grep -q -e "\\\\DIFadd{ *$deleted *}" -e "\\\\DIFdel{ *$added *}" "$workspace/build/diff.tex"; then
+        printf 'Changes were marked in the wrong direction.\n' >&2
+        exit 1
+    fi
+    grep "Committed shared text." "$workspace/build/diff.tex" | grep -vq 'DIF'
+    rm -rf -- "$workspace"
     rm diff.pdf
-    [[ $(caller_state) == "$before" ]]
+    [[ $(caller_state) == "$before" ]] || false
 }
 
 run_diff "$old_commit" "$new_commit" "Original" "Updated" "$document" HEAD~1
@@ -91,8 +103,8 @@ printf '%s\n' "Unstaged edit." > "$document"
 printf '%s\n' "Untracked file." > docs/local.txt
 printf '%s\n' "Ignored file." > docs/ignored.txt
 run_diff "$old_commit" "$new_commit" "Original" "Updated" "$document" baseline
-[[ $(cat docs/local.txt) == "Untracked file." ]]
-[[ $(cat docs/ignored.txt) == "Ignored file." ]]
+[[ $(cat docs/local.txt) == "Untracked file." ]] || false
+[[ $(cat docs/ignored.txt) == "Ignored file." ]] || false
 
 (
     cd docs
@@ -119,10 +131,10 @@ if "$script" docs/local.txt baseline > "$fixture/output" 2>&1; then
     exit 1
 fi
 grep -Fq -- "'docs/local.txt' is missing from commit $old_commit" "$fixture/output"
-[[ ! -s "$RENDER_LOG" ]]
-[[ $(caller_state) == "$before" ]]
-[[ ! -e diff.pdf ]]
-[[ -z $(ls -A "$TMPDIR") ]]
+[[ ! -s "$RENDER_LOG" ]] || false
+[[ $(caller_state) == "$before" ]] || false
+[[ ! -e diff.pdf ]] || false
+[[ -z $(ls -A "$TMPDIR") ]] || false
 
 mv docs "$fixture/caller-docs"
 run_diff "$old_commit" "$cross_commit" "Original" "Alternate" "$document" baseline another-branch
