@@ -33,7 +33,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             texlive-latex-base texlive-latex-recommended texlive-latex-extra \
             texlive-fonts-recommended texlive-bibtex-extra lmodern \
-            texlive-luatex texlive-xetex texlive-publishers biber \
+            texlive-luatex texlive-xetex texlive-publishers texlive-plain-generic biber \
             tex-gyre fonts-texgyre \
             latexdiff latexmk poppler-utils \
             r-base-core r-cran-knitr r-cran-rmarkdown
