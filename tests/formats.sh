@@ -36,7 +36,7 @@ expect_format_failure() {
         return 1
     fi
     grep -Fq -- "$message" "$fixture/run.log" || { cat "$fixture/run.log"; return 1; }
-    [[ ! -e diff.pdf ]]
+    [[ ! -e diff.pdf ]] || false
 }
 
 init_repo "$fixture/project"
