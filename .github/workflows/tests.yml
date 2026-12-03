@@ -1,0 +1,45 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  contract:
+    # Stubbed rendering tools: checks failure reporting, cleanup, and
+    # publishing on both Linux Bash and the macOS system Bash 3.2.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash tests/run.sh --contract-only
+
+  render:
+    # Real Quarto, R, and TeX renders of disposable two-revision fixtures.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install TeX, latexdiff, R, and pdftotext
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            texlive-latex-base texlive-latex-recommended texlive-latex-extra \
+            texlive-fonts-recommended texlive-bibtex-extra lmodern \
+            latexdiff latexmk poppler-utils \
+            r-base-core r-cran-knitr r-cran-rmarkdown
+      - uses: quarto-dev/quarto-actions/setup@v2
+      - name: Show toolchain versions
+        run: |
+          quarto --version
+          latexdiff --version
+          pdflatex --version | head -1
+          Rscript --version
+      - run: bash tests/run.sh

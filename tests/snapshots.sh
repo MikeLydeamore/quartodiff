@@ -70,12 +70,24 @@ run_diff() {
     shift 4
     before=$(caller_state)
     : > "$RENDER_LOG"
-    "$script" "$@" > "$fixture/output" 2>&1 || { cat "$fixture/output"; exit 1; }
+    "$script" --keep-workspace "$@" > "$fixture/output" 2>&1 || { cat "$fixture/output"; exit 1; }
     pdftotext diff.pdf "$fixture/pdf-text"
     grep -Fq -- "$deleted" "$fixture/pdf-text"
     grep -Fq -- "$added" "$fixture/pdf-text"
     grep -Fq -- "Committed shared text." "$fixture/pdf-text"
     [[ $(cat "$RENDER_LOG") == "$old"$'\n'"$new" ]]
+    # The words must be marked as a deletion and an addition, and the
+    # unchanged include must not be marked at all.
+    workspace=$(sed -n 's/^quartodiff: kept workspace at //p' "$fixture/output")
+    [[ -d $workspace ]]
+    grep -q "\\\\DIFdel{ *$deleted *}" "$workspace/build/diff.tex"
+    grep -q "\\\\DIFadd{ *$added *}" "$workspace/build/diff.tex"
+    if grep -q -e "\\\\DIFadd{ *$deleted *}" -e "\\\\DIFdel{ *$added *}" "$workspace/build/diff.tex"; then
+        printf 'Changes were marked in the wrong direction.\n' >&2
+        exit 1
+    fi
+    grep "Committed shared text." "$workspace/build/diff.tex" | grep -vq 'DIF'
+    rm -rf -- "$workspace"
     rm diff.pdf
     [[ $(caller_state) == "$before" ]]
 }
