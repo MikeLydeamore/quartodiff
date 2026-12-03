@@ -26,16 +26,24 @@ STUB
 cat >"$bin/quarto" <<'STUB'
 #!/bin/bash
 set -eu
-[[ $# == 6 && $1 == render && $2 == './paper draft.qmd' && -f $2 ]] || exit 91
+[[ $2 == './paper draft.qmd' && -f $2 ]] || exit 91
+if [[ $1 == inspect ]]; then
+    [[ $# == 3 ]] || exit 91
+    printf '%s\n' '{"formats":{"pdf":{"identifier":{"base-format":"pdf"},"pandoc":{"to":"pdf"},"render":{"output-ext":"pdf"}}}}' >"$3"
+    exit 0
+fi
+[[ $# == 10 && $1 == render && $3 == --to && $4 == pdf && $7 == -M &&
+    $8 == keep-tex:true && $9 == -M && ${10} == latex-clean:false ]] || exit 91
 case $6 in
-    *-old.tex) stage=old-render; expected=old ;;
-    *-new.tex) stage=new-render; expected=new ;;
+    *-old.pdf) stage=old-render; expected=old ;;
+    *-new.pdf) stage=new-render; expected=new ;;
     *) exit 92 ;;
 esac
 [[ $(cat "$2") == "$expected" ]] || exit 93
 [[ ${FAIL_STAGE-} != "$stage" ]] || exit 25
 [[ ${FAIL_STAGE-} != "$stage-missing-tex" ]] || exit 0
-printf '%s\n' "$expected" >"$6"
+printf '%s\n' "$expected" >paper-draft.tex
+printf '%s\n' 'This is pdfTeX, stub' >paper-draft.log
 if [[ $expected == new && ${FAIL_STAGE-} != missing-figure ]]; then
     touch 'generated figure.pdf'
 fi
@@ -54,7 +62,8 @@ cat >"$bin/latexmk" <<'STUB'
 #!/bin/bash
 set -eu
 [[ $(cat "${@: -1}") == 'diff TeX' ]] || exit 95
-out_dir=${4#-outdir=}
+[[ $1 == -norc && $2 == -pdf && $3 == -Werror ]] || exit 95
+out_dir=${6#-outdir=}
 if [[ ! -f 'generated figure.pdf' ]]; then
     echo 'LaTeX Error: File generated figure.pdf not found.' >&2
     exit 27
@@ -72,11 +81,6 @@ if [[ -n ${BARRIER-} ]]; then
     [[ -f "$BARRIER/release" ]] || exit 97
 fi
 printf '%s\n' "${PDF_CONTENT:-completed PDF}" >"$out_dir/diff.pdf"
-STUB
-
-cat >"$bin/pdflatex" <<'STUB'
-#!/bin/bash
-exit 96
 STUB
 
 chmod +x "$bin/"*
@@ -102,7 +106,7 @@ assert_clean() {
     [[ $("$REAL_GIT" rev-parse HEAD) == "$head_before" ]]
     [[ $(cat "$document") == 'uncommitted edit' ]]
     ! compgen -G '.quartodiff.*' >/dev/null &&
-        [[ -z $(ls -A "$TMPDIR") ]]
+        ! compgen -G "$TMPDIR/quartodiff.*" >/dev/null
 }
 
 expect_failure() {
@@ -118,11 +122,12 @@ expect_failure() {
 
 expect_failure 2 'expected a Quarto document' "$script" "$document"
 expect_failure 2 'expected a Quarto document' "$script" "$document" HEAD~1 HEAD extra
+expect_failure 2 '--to expects a Quarto format name' "$script" --to
 mkdir "$scratch/incomplete-path"
 for tool in git quarto latexdiff latexmk; do
     ln -s "$bin/$tool" "$scratch/incomplete-path/$tool"
 done
-expect_failure 1 "required command 'pdflatex' is missing" \
+expect_failure 1 "required command 'perl' is missing" \
     env PATH="$scratch/incomplete-path" "$script" "$document" HEAD~1
 expect_failure 1 'is missing from commit' "$script" nonexistent.qmd HEAD~1
 expect_failure 1 'does not resolve to a commit' "$script" "$document" invalid-ref

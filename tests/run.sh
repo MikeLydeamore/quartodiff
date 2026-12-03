@@ -8,7 +8,7 @@ tests=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 suites=(output-contract)
 case ${1-} in
     --contract-only) ;;
-    '') suites+=(snapshots resources) ;;
+    '') suites+=(snapshots resources formats) ;;
     *) echo "Usage: tests/run.sh [--contract-only]" >&2; exit 2 ;;
 esac
 

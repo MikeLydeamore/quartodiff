@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # Run with bash tests/snapshots.sh. Requires Quarto, latexdiff, latexmk
-# with pdfLaTeX, and pdftotext.
+# with LuaLaTeX, and pdftotext.
 set -Ee
 trap 'printf "Snapshot test failed at line %s.\n" "$LINENO" >&2' ERR
 
