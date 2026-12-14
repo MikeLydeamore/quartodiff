@@ -146,6 +146,10 @@ ln -s absent-target diff.pdf
 expect_failure 1 'output already exists' "$script" "$document" HEAD~1
 [[ $(readlink diff.pdf) == absent-target ]] || false
 rm diff.pdf
+printf 'pre-existing Word diff\n' >diff.docx
+expect_failure 1 'output already exists' "$script" --to docx "$document" HEAD~1
+[[ $(cat diff.docx) == 'pre-existing Word diff' ]] || false
+rm diff.docx
 
 for test_case in \
     'old-checkout 23 old-checkout' \

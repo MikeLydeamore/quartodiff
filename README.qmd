@@ -18,7 +18,9 @@ image_read_pdf("diff.pdf", pages = 1) |>
 
 # quartodiff
 
-A simple wrapper around git and latexdiff for Quarto Latex documents.
+A simple wrapper around git and latexdiff for Quarto Latex documents. It
+can also compare Quarto Word documents and write the changes as Word
+tracked changes.
 
 ## Installation
 
@@ -28,6 +30,9 @@ You need Git, Quarto, Perl, `latexdiff`, `latexmk`, and a LaTeX distribution
 with the engine your document uses (`pdflatex`, `lualatex`, or `xelatex`).
 Install any additional dependencies your document needs, such as R and
 its packages, BibTeX for natbib, or Biber for biblatex.
+
+A Word diff needs only Git, Quarto, Perl, and your document's own
+dependencies: Quarto's bundled Pandoc does the comparison.
 
 ## Usage
 
@@ -45,9 +50,10 @@ private checkout; your working tree and index stay intact, and
 uncommitted changes are excluded. Only compare revisions you trust:
 Quarto can execute their code with your usual permissions.
 
-On success the script writes `diff.pdf` in the directory where you invoked
-it. If `diff.pdf` already exists, move it somewhere else before running the
-script. When two runs target the same directory, the first to publish wins
+On success the script writes `diff.pdf`, or `diff.docx` for a
+[Word diff](#word-output-with-tracked-changes), in the directory where you
+invoked it. If that file already exists, move it somewhere else before
+running the script. When two runs target the same directory, the first to publish wins
 and the other exits with an error.
 
 If a stage fails, the script reports which stage failed and exits nonzero.
@@ -91,6 +97,40 @@ are resolved in each snapshot before `latexdiff` expands them. The final
 PDF uses the new revision's preamble, bibliography, classes, and styles.
 Macro-generated paths, TeX imports, and custom graphics search paths are
 outside the figure comparison.
+
+### Word output with tracked changes
+
+Pass `--to docx`, or the name of another Word format your document
+configures, to write `diff.docx` instead of a PDF:
+
+`quartodiff --to docx paper.qmd HEAD~1`
+
+Without `--to`, quartodiff always builds a PDF, so a document that only
+configures Word formats needs `--to`. Both revisions are rendered with the
+selected format and read back with Pandoc's Word reader. The rendered
+documents are compared block by block and word by word, and each
+difference becomes a Word tracked change attributed to `quartodiff` and
+dated with the new commit. Review them in Word's Review pane: accepting
+every change gives the text of the new render, and rejecting every change
+gives the text of the old one.
+
+- Text is compared as rendered, including the title, subtitle, author,
+  footnotes, citations, the bibliography, and cross-reference labels.
+- Lists are compared item by item and tables row by row and cell by cell.
+  Whole rows that were added or removed are tracked as rows.
+- Code and its output are compared line by line.
+- A changed equation appears as the old equation deleted and the new one
+  inserted.
+- Figures are compared by image content. An unchanged figure appears once;
+  a changed figure appears as the old image deleted and the new one
+  inserted.
+
+The diff takes its styles, page setup, headers, and footers from the new
+render. Formatting changes alone, such as a new style, font, column width,
+or page layout, are not tracked. Content that Pandoc cannot read back from
+a Word file, such as fields like a table of contents, text boxes, and
+comments, is not compared and may be missing from `diff.docx`. Code loses
+its syntax highlighting.
 
 ## Example
 
@@ -150,3 +190,8 @@ directory and leaves your checkout untouched.
 - `tests/formats.sh` checks explicit PDF format selection, LuaLaTeX and
   XeLaTeX, citations and cross-references, and the Elsevier example. It also
   needs BibTeX, Biber, TeX Gyre Termes, and R with `knitr` and `rmarkdown`.
+- `tests/docx.sh` checks Word diffs: that accepting every tracked change
+  gives the new render and rejecting every change gives the old one, and
+  that paragraphs, table rows, equations, footnotes, and figures are
+  tracked. It reads the Word files with `tests/docx-text.pl` and needs
+  Quarto, Perl, and R with `knitr` and `rmarkdown`, but no TeX.
