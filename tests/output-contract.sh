@@ -128,6 +128,8 @@ expect_failure() {
 expect_failure 2 'expected a Quarto document' "$script" "$document"
 expect_failure 2 'expected a Quarto document' "$script" "$document" HEAD~1 HEAD extra
 expect_failure 2 '--to expects a Quarto format name' "$script" --to
+expect_failure 2 '--author expects a name' "$script" --author '' "$document" HEAD~1
+expect_failure 2 '--author applies only to Word diffs' "$script" --author Reviewer "$document" HEAD~1
 mkdir "$scratch/incomplete-path"
 for tool in git quarto latexdiff latexmk; do
     ln -s "$bin/$tool" "$scratch/incomplete-path/$tool"
@@ -146,6 +148,10 @@ ln -s absent-target diff.pdf
 expect_failure 1 'output already exists' "$script" "$document" HEAD~1
 [[ $(readlink diff.pdf) == absent-target ]] || false
 rm diff.pdf
+printf 'pre-existing Word diff\n' >diff.docx
+expect_failure 1 'output already exists' "$script" --to docx "$document" HEAD~1
+[[ $(cat diff.docx) == 'pre-existing Word diff' ]] || false
+rm diff.docx
 
 for test_case in \
     'old-checkout 23 old-checkout' \

@@ -1,7 +1,7 @@
 #!/bin/bash
 
 usage() {
-    echo "Usage: quartodiff [--keep-workspace] [--to FORMAT] [--old-path PATH] [--] filename.qmd OLD [NEW]"
+    echo "Usage: quartodiff [--keep-workspace] [--to FORMAT] [--old-path PATH] [--author NAME] [--] filename.qmd OLD [NEW]"
 }
 
 fail() {
@@ -14,6 +14,7 @@ fail() {
 keep_workspace=false
 requested_format=
 old_path=
+revision_author=
 while [[ ${1-} == -* ]]; do
     case $1 in
         -h|--help) usage; exit 0 ;;
@@ -31,6 +32,12 @@ while [[ ${1-} == -* ]]; do
             old_path=$2
             shift 2
             ;;
+        --author)
+            [[ -n ${2-} ]] || fail 2 "--author expects a name for Word's tracked changes"
+            [[ -z "$revision_author" ]] || fail 2 "--author may only be specified once"
+            revision_author=$2
+            shift 2
+            ;;
         --) shift; break ;;
         *) fail 2 "unknown option '$1'" ;;
     esac
@@ -40,15 +47,35 @@ if [[ $# -lt 2 || $# -gt 3 || -z $1 ]]; then
     fail 2 "expected a Quarto document, an old Git revision, and optionally a new revision"
 fi
 
-for tool in git quarto latexdiff latexmk perl; do
-    command -v "$tool" >/dev/null || fail 1 "preflight: required command '$tool' is missing"
-done
+require_tools() {
+    local tool
+    for tool in "$@"; do
+        command -v "$tool" >/dev/null || fail 1 "preflight: required command '$tool' is missing"
+    done
+}
+
+# Set the output for a diff of KIND (pdf or docx), which must not exist yet.
+check_output() {
+    output_file="diff.$1"
+    output="$caller_dir/$output_file"
+    if [[ -e "$output" || -L "$output" ]]; then
+        fail 1 "preflight: output already exists at '$output'"
+    fi
+}
+
+# Without --to the diff is a PDF; a named format is checked once inspected.
+require_tools git quarto perl
+if [[ -z "$requested_format" ]]; then
+    [[ -z "$revision_author" ]] ||
+        fail 2 "--author applies only to Word diffs; select one with --to docx"
+    require_tools latexdiff latexmk
+fi
 
 caller_dir=$(pwd -P) || fail 1 "preflight: cannot resolve the current directory"
-output="$caller_dir/diff.pdf"
-if [[ -e "$output" || -L "$output" ]]; then
-    fail 1 "preflight: output already exists at '$output'"
-fi
+case $requested_format in
+    '') check_output pdf ;;
+    docx) check_output docx ;;
+esac
 
 repo_start=$(cd -- "$(dirname -- "$1")" 2>/dev/null && pwd -P) ||
     repo_start=$caller_dir
@@ -362,6 +389,14 @@ if (!$format) {
     $format = $pdf[0] // 'pdf';
 }
 my $settings = $formats->{$format};
+my $base = $settings ? $settings->{identifier}{'base-format'} // '' : '';
+if (($settings && $base eq 'docx' && ($settings->{pandoc}{to} // '') eq 'docx') ||
+    (!$settings && $format eq 'docx')) {
+    # Word output: Quarto can render its built-in docx format for any document.
+    die "format '$format' uses an unsupported format modifier\n" unless $format =~ /\A[\w.-]+\z/a;
+    print "$format docx\n";
+    exit 0;
+}
 if (!$settings && $format eq 'pdf' && !@pdf) {
     # Quarto can render its built-in PDF format even when the document
     # defaults to HTML. Read inherited PDF settings from the inspection.
@@ -370,9 +405,9 @@ if (!$settings && $format eq 'pdf' && !@pdf) {
     die "format '$format' is unavailable; configured formats: " . join(', ', sort keys %$formats) . "\n";
 } elsif (($settings->{identifier}{'base-format'} // '') ne 'pdf' ||
          ($settings->{pandoc}{to} // '') ne 'pdf') {
-    die "format '$format' is unsupported; select a LaTeX-based Quarto pdf format\n";
+    die "format '$format' is unsupported; select a LaTeX-based Quarto pdf format or a docx format\n";
 }
-die "cannot determine settings for the built-in PDF format; declare format: pdf\n" unless $settings;
+die "cannot determine settings for the built-in PDF format; declare format: pdf, or pass --to docx for a Word diff\n" unless $settings;
 die "format '$format' uses an unsupported format modifier\n" unless $format =~ /\A[\w.-]+\z/a;
 
 my $pandoc = $settings->{pandoc};
@@ -396,7 +431,7 @@ for my $key (sort keys %unsupported) {
     die "format '$format' uses unsupported setting '$key'\n"
         if ref($value) eq 'ARRAY' ? @$value : $value;
 }
-print "$format\n";
+print "$format pdf\n";
 PERL
 }
 
@@ -420,6 +455,754 @@ rendered_engine() {
         'This is XeTeX,'*) printf '%s\n' -xelatex ;;
         *) fail 1 "$stage: unrecognised LaTeX engine in '$1'" ;;
     esac
+}
+
+# Print the path of a uniquely named Quarto output within a checkout. Quarto
+# can place it beside the input or in a project's output directory.
+find_render() {
+    local path
+    local -a found=()
+    while IFS= read -r -d '' path; do
+        found+=("$path")
+    done < <(find "$1" -name "$2" -type f -print0)
+    [[ ${#found[@]} == 1 ]] || return 1
+    printf '%s\n' "${found[0]}"
+}
+
+# The Word diff, as a Pandoc Lua script. Keep it in the CLI so the
+# single-file installation works.
+docx_lua() {
+    cat <<'LUA'
+-- merge OLD.json NEW.json OUT.json AUTHOR DATE: merge two documents read
+-- from Word into one whose differences are insertion and deletion spans,
+-- which Pandoc's docx writer turns into Word tracked changes.
+-- finish IN.docx OUT.docx AUTHOR DATE: complete the tracked changes that
+-- Pandoc's writer cannot express.
+local mode, input_path, new_path, out_path, author, date = table.unpack(arg)
+if mode == 'finish' then
+  out_path, author, date = new_path, out_path, author
+end
+
+-- Wholly inserted or deleted paragraphs carry an empty bookmark with this
+-- prefix, which finish turns into a tracked paragraph mark.
+local marker = 'quartodiff-paragraph-'
+local row_marker = 'quartodiff-row-'
+local markers = 0
+local function paragraph_marker(kind)
+  markers = markers + 1
+  return pandoc.Span({}, pandoc.Attr(marker .. kind .. '-' .. markers))
+end
+
+local function read_doc(path)
+  local file = assert(io.open(path, 'rb'))
+  local text = file:read('a')
+  file:close()
+  return pandoc.read(text, 'json')
+end
+
+-- Images are compared by content: record each file under its hash.
+local images = {}
+local function normalize(doc)
+  return doc:walk {
+    Image = function(image)
+      local file = io.open(image.src, 'rb')
+      if not file then error('cannot read image ' .. image.src) end
+      local hash = pandoc.utils.sha1(file:read('a'))
+      file:close()
+      images[hash] = images[hash] or image.src
+      image.src = 'quartodiff-image:' .. hash
+      return image
+    end,
+    SoftBreak = function() return pandoc.Space() end,
+    -- The docx writer reapplies these default paragraph styles itself.
+    Div = function(div)
+      local style = div.attributes['custom-style']
+      if div.identifier == '' and #div.classes == 0 and #div.attributes == 1 and
+          (style == 'Body Text' or style == 'First Paragraph' or style == 'Compact') then
+        return div.content
+      end
+    end,
+  }
+end
+
+local function change(kind)
+  return pandoc.Attr('', { kind }, { author = author, date = date })
+end
+
+local function native(x) return pandoc.write(pandoc.Pandoc(x), 'native') end
+
+local function block_key(block) return native({ block }) end
+
+local function inline_key(inline)
+  local tag = inline.tag
+  if tag == 'Str' then return 'S' .. inline.text end
+  if tag == 'Space' then return ' ' end
+  return native({ pandoc.Plain({ inline }) })
+end
+
+local function words(x)
+  local result = {}
+  local function add(text)
+    for word in text:gmatch('%S+') do result[#result + 1] = word end
+  end
+  local function collect(blocks)
+    pandoc.Blocks(blocks):walk {
+      Str = function(str) add(str.text) end,
+      Code = function(code) add(code.text) end,
+      CodeBlock = function(code) add(code.text) end,
+      Math = function(math) add(math.text) end,
+      Image = function(image) add(image.src) end,
+    }
+  end
+  if pandoc.utils.type(x) == 'Row' then
+    for _, cell in ipairs(x.cells) do collect(cell.contents) end
+  elseif pandoc.utils.type(x) == 'Block' then
+    collect({ x })
+  else
+    collect(x)
+  end
+  return result
+end
+
+-- Dice coefficient of two word lists.
+local function similarity(wa, wb)
+  if #wa + #wb == 0 then return 0.5 end
+  local counts, common = {}, 0
+  for _, w in ipairs(wa) do counts[w] = (counts[w] or 0) + 1 end
+  for _, w in ipairs(wb) do
+    if (counts[w] or 0) > 0 then counts[w] = counts[w] - 1; common = common + 1 end
+  end
+  return 2 * common / (#wa + #wb)
+end
+
+-- Longest common subsequence of two key lists, as edit operations:
+-- {'=', i, j}, {'-', i} or {'+', j}.
+local function lcs(a, b)
+  local n, m = #a, #b
+  local lo = 1
+  while lo <= n and lo <= m and a[lo] == b[lo] do lo = lo + 1 end
+  local hi_a, hi_b = n, m
+  while hi_a >= lo and hi_b >= lo and a[hi_a] == b[hi_b] do
+    hi_a, hi_b = hi_a - 1, hi_b - 1
+  end
+  local ops = {}
+  for i = 1, lo - 1 do ops[#ops + 1] = { '=', i, i } end
+  -- table[i][j]: LCS length of a[i..hi_a] and b[j..hi_b].
+  local rows = {}
+  for i = hi_a + 1, lo, -1 do
+    local row, below = {}, rows[i + 1]
+    for j = hi_b + 1, lo, -1 do
+      if i > hi_a or j > hi_b then
+        row[j] = 0
+      elseif a[i] == b[j] then
+        row[j] = below[j + 1] + 1
+      else
+        local down, right = below[j], row[j + 1]
+        row[j] = down >= right and down or right
+      end
+    end
+    rows[i] = row
+  end
+  local i, j = lo, lo
+  while i <= hi_a or j <= hi_b do
+    if i <= hi_a and j <= hi_b and a[i] == b[j] then
+      ops[#ops + 1] = { '=', i, j }; i, j = i + 1, j + 1
+    elseif i <= hi_a and (j > hi_b or rows[i + 1][j] >= rows[i][j + 1]) then
+      -- Prefer deletions, so they precede insertions within a change.
+      ops[#ops + 1] = { '-', i }; i = i + 1
+    else
+      ops[#ops + 1] = { '+', j }; j = j + 1
+    end
+  end
+  for k = 1, n - hi_a do ops[#ops + 1] = { '=', hi_a + k, hi_b + k } end
+  return ops
+end
+
+-- Group operations into runs of equal items and changes.
+local function hunks(ops, a, b)
+  local result, current = {}, nil
+  for _, op in ipairs(ops) do
+    if op[1] == '=' then
+      current = nil
+      result[#result + 1] = { equal = b[op[3]] }
+    else
+      if not current then
+        current = { old = {}, new = {} }
+        result[#result + 1] = current
+      end
+      if op[1] == '-' then
+        table.insert(current.old, a[op[2]])
+      else
+        table.insert(current.new, b[op[2]])
+      end
+    end
+  end
+  return result
+end
+
+-- Pair the old and new items of one change, in order, maximising the
+-- similarity of compatible pairs. Returns steps {old, new}, either may be nil.
+local function pair(old, new, compatible)
+  local n, m = #old, #new
+  local score, sims, old_words, new_words = {}, {}, {}, {}
+  for i = 1, n do old_words[i] = words(old[i]) end
+  for j = 1, m do new_words[j] = words(new[j]) end
+  for i = 0, n do score[i] = { [0] = 0 }; sims[i] = {} end
+  for j = 1, m do score[0][j] = 0 end
+  for i = 1, n do
+    for j = 1, m do
+      local best = math.max(score[i - 1][j], score[i][j - 1])
+      if compatible(old[i], new[j]) then
+        local s = similarity(old_words[i], new_words[j])
+        sims[i][j] = s
+        if s >= 0.3 or (n == 1 and m == 1) then
+          best = math.max(best, score[i - 1][j - 1] + s + 1)
+        end
+      end
+      score[i][j] = best
+    end
+  end
+  local steps, i, j = {}, n, m
+  while i > 0 or j > 0 do
+    local s = i > 0 and j > 0 and sims[i][j]
+    if s and (s >= 0.3 or (n == 1 and m == 1)) and score[i][j] == score[i - 1][j - 1] + s + 1 then
+      table.insert(steps, 1, { old[i], new[j] }); i, j = i - 1, j - 1
+    elseif j > 0 and (i == 0 or score[i][j] == score[i][j - 1]) then
+      table.insert(steps, 1, { nil, new[j] }); j = j - 1
+    else
+      table.insert(steps, 1, { old[i], nil }); i = i - 1
+    end
+  end
+  -- Show what was removed before what replaced it.
+  local ordered, pending = {}, {}
+  for _, step in ipairs(steps) do
+    if step[1] and step[2] then
+      for _, p in ipairs(pending) do ordered[#ordered + 1] = p end
+      pending = {}
+      ordered[#ordered + 1] = step
+    elseif step[1] then
+      ordered[#ordered + 1] = step
+    else
+      pending[#pending + 1] = step
+    end
+  end
+  for _, p in ipairs(pending) do ordered[#ordered + 1] = p end
+  return ordered
+end
+
+local mark_blocks, diff_blocks
+
+local function code_lines(text)
+  local lines = {}
+  for line in (text .. '\n'):gmatch('(.-)\n') do lines[#lines + 1] = line end
+  return lines
+end
+
+-- A code block as a Source Code paragraph whose lines may be marked.
+local function code_div(lines, attr, kind)
+  local inlines = {}
+  for k, line in ipairs(lines) do
+    local content = { pandoc.Code(line[2], attr) }
+    if k < #lines then content[#content + 1] = pandoc.LineBreak() end
+    if line[1] then
+      inlines[#inlines + 1] = pandoc.Span(content, change(line[1]))
+    else
+      for _, x in ipairs(content) do inlines[#inlines + 1] = x end
+    end
+  end
+  if kind then inlines[#inlines + 1] = paragraph_marker(kind) end
+  return pandoc.Div({ pandoc.Para(inlines) }, pandoc.Attr('', {}, { ['custom-style'] = 'Source Code' }))
+end
+
+function mark_blocks(blocks, kind)
+  local function wrap(el)
+    local content = pandoc.Inlines {}
+    if #el.content > 0 then content:insert(pandoc.Span(el.content, change(kind))) end
+    content:insert(paragraph_marker(kind))
+    el.content = content
+    return el
+  end
+  return pandoc.Blocks(blocks):walk {
+    Para = wrap, Plain = wrap, Header = wrap,
+    CodeBlock = function(code)
+      local lines = {}
+      for _, line in ipairs(code_lines(code.text)) do lines[#lines + 1] = { kind, line } end
+      return code_div(lines, code.attr, kind)
+    end,
+  }
+end
+
+-- Mark inlines within a paragraph that is otherwise kept.
+local function mark_inlines(inlines, kind)
+  inlines = pandoc.Inlines(inlines):walk {
+    Note = function(note)
+      note.content = mark_blocks(note.content, kind)
+      return note
+    end,
+  }
+  return pandoc.Inlines { pandoc.Span(inlines, change(kind)) }
+end
+
+local diff_inlines
+
+local function same_container(a, b)
+  if a.tag ~= b.tag then return false end
+  local tag = a.tag
+  if tag == 'Emph' or tag == 'Strong' or tag == 'Underline' or tag == 'Strikeout' or
+      tag == 'Superscript' or tag == 'Subscript' or tag == 'SmallCaps' then
+    return true
+  elseif tag == 'Span' then
+    return native({ pandoc.Plain({ pandoc.Span({}, a.attr) }) }) ==
+        native({ pandoc.Plain({ pandoc.Span({}, b.attr) }) })
+  elseif tag == 'Link' then
+    return a.target == b.target
+  elseif tag == 'Quoted' then
+    return a.quotetype == b.quotetype
+  end
+  return false
+end
+
+function diff_inlines(old, new)
+  local a, b = {}, {}
+  for i, x in ipairs(old) do a[i] = inline_key(x) end
+  for j, x in ipairs(new) do b[j] = inline_key(x) end
+  local groups = hunks(lcs(a, b), old, new)
+  -- Absorb a lone space between two changes so a reworded phrase reads as
+  -- one deletion and one insertion.
+  local merged = {}
+  for k, group in ipairs(groups) do
+    local prev, nxt = merged[#merged], groups[k + 1]
+    if group.equal and group.equal.tag == 'Space' and prev and not prev.equal and
+        nxt and not nxt.equal then
+      table.insert(prev.old, pandoc.Space())
+      table.insert(prev.new, pandoc.Space())
+    elseif not group.equal and prev and not prev.equal then
+      for _, x in ipairs(group.old) do table.insert(prev.old, x) end
+      for _, x in ipairs(group.new) do table.insert(prev.new, x) end
+    else
+      merged[#merged + 1] = group
+    end
+  end
+  local result = pandoc.Inlines {}
+  for _, group in ipairs(merged) do
+    if group.equal then
+      result:insert(group.equal)
+    else
+      local o, n = group.old, group.new
+      if #o == 1 and #n == 1 and same_container(o[1], n[1]) then
+        local x = n[1]:clone()
+        x.content = diff_inlines(o[1].content, n[1].content)
+        result:insert(x)
+      elseif #o == 1 and #n == 1 and o[1].tag == 'Note' and n[1].tag == 'Note' then
+        result:insert(pandoc.Note(diff_blocks(o[1].content, n[1].content)))
+      else
+        if #o > 0 then result:extend(mark_inlines(o, 'deletion')) end
+        if #n > 0 then result:extend(mark_inlines(n, 'insertion')) end
+      end
+    end
+  end
+  return result
+end
+
+-- Diff two lists of rows or list items; pair_fn merges a compatible pair.
+local function diff_seq(old, new, key_fn, compatible, merge, mark)
+  local a, b = {}, {}
+  for i, x in ipairs(old) do a[i] = key_fn(x) end
+  for j, x in ipairs(new) do b[j] = key_fn(x) end
+  local result = {}
+  for _, group in ipairs(hunks(lcs(a, b), old, new)) do
+    if group.equal then
+      result[#result + 1] = group.equal
+    else
+      for _, step in ipairs(pair(group.old, group.new, compatible)) do
+        local o, n = step[1], step[2]
+        if o and n then
+          for _, x in ipairs(merge(o, n)) do result[#result + 1] = x end
+        elseif o then
+          result[#result + 1] = mark(o, 'deletion')
+        else
+          result[#result + 1] = mark(n, 'insertion')
+        end
+      end
+    end
+  end
+  return result
+end
+
+local function cells_key(row)
+  local parts = {}
+  for _, cell in ipairs(row.cells) do parts[#parts + 1] = native(cell.contents) end
+  return table.concat(parts, '\0')
+end
+
+local function mark_row(row, kind)
+  row = row:clone()
+  for _, cell in ipairs(row.cells) do cell.contents = mark_blocks(cell.contents, kind) end
+  -- A bookmark in the first cell tells finish to track the row itself.
+  local first = row.cells[1]
+  if first then
+    markers = markers + 1
+    local row_mark = pandoc.Span({}, pandoc.Attr(row_marker .. kind .. '-' .. markers))
+    local block = first.contents[1]
+    if block and (block.tag == 'Para' or block.tag == 'Plain') then
+      block.content:insert(row_mark)
+    else
+      first.contents:insert(1, pandoc.Plain({ row_mark }))
+    end
+  end
+  return row
+end
+
+local function diff_rows(old, new)
+  return diff_seq(old, new, cells_key,
+    function(o, n) return #o.cells == #n.cells end,
+    function(o, n)
+      local row = n:clone()
+      for k, cell in ipairs(row.cells) do
+        cell.contents = diff_blocks(o.cells[k].contents, cell.contents)
+      end
+      return { row }
+    end,
+    mark_row)
+end
+
+local function replace(o, n)
+  local result = pandoc.Blocks {}
+  result:extend(mark_blocks({ o }, 'deletion'))
+  result:extend(mark_blocks({ n }, 'insertion'))
+  return result
+end
+
+local function compatible_blocks(o, n)
+  if o.tag ~= n.tag then return false end
+  if o.tag == 'Header' then return o.level == n.level end
+  if o.tag == 'Div' then
+    return o.attributes['custom-style'] == n.attributes['custom-style']
+  end
+  if o.tag == 'Table' then return #o.colspecs == #n.colspecs and #o.bodies == #n.bodies end
+  return true
+end
+
+local function diff_block(o, n)
+  local tag = n.tag
+  if not compatible_blocks(o, n) then return replace(o, n) end
+  if tag == 'Para' or tag == 'Plain' or tag == 'Header' then
+    local x = n:clone()
+    x.content = diff_inlines(o.content, n.content)
+    return { x }
+  elseif tag == 'Div' or tag == 'BlockQuote' then
+    local x = n:clone()
+    x.content = diff_blocks(o.content, n.content)
+    return { x }
+  elseif tag == 'Figure' then
+    local x = n:clone()
+    x.content = diff_blocks(o.content, n.content)
+    x.caption.long = diff_blocks(o.caption.long, n.caption.long)
+    return { x }
+  elseif tag == 'BulletList' or tag == 'OrderedList' then
+    local x = n:clone()
+    x.content = diff_seq(o.content, n.content, native,
+      function() return true end,
+      function(oi, ni) return { diff_blocks(oi, ni) } end,
+      mark_blocks)
+    return { x }
+  elseif tag == 'CodeBlock' then
+    local a, b = code_lines(o.text), code_lines(n.text)
+    local lines = {}
+    for _, op in ipairs(lcs(a, b)) do
+      if op[1] == '=' then lines[#lines + 1] = { nil, b[op[3]] }
+      elseif op[1] == '-' then lines[#lines + 1] = { 'deletion', a[op[2]] }
+      else lines[#lines + 1] = { 'insertion', b[op[2]] } end
+    end
+    return { code_div(lines, n.attr) }
+  elseif tag == 'Table' then
+    local x = n:clone()
+    x.caption.long = diff_blocks(o.caption.long, n.caption.long)
+    x.head.rows = diff_rows(o.head.rows, n.head.rows)
+    for k, body in ipairs(x.bodies) do
+      body.head = diff_rows(o.bodies[k].head, body.head)
+      body.body = diff_rows(o.bodies[k].body, body.body)
+    end
+    x.foot.rows = diff_rows(o.foot.rows, n.foot.rows)
+    return { x }
+  end
+  return replace(o, n)
+end
+
+function diff_blocks(old, new)
+  return pandoc.Blocks(diff_seq(old, new, block_key, compatible_blocks,
+    diff_block, function(x, kind) return mark_blocks({ x }, kind)[1] end))
+end
+
+local function diff_meta(o, n)
+  local to, tn = pandoc.utils.type(o), pandoc.utils.type(n)
+  if to == 'Inlines' and tn == 'Inlines' then return diff_inlines(o, n) end
+  if to == 'Blocks' and tn == 'Blocks' then return diff_blocks(o, n) end
+  if to == 'List' and tn == 'List' then
+    local result = pandoc.List {}
+    for k = 1, math.max(#o, #n) do
+      if o[k] == nil then result:insert(mark_inlines(pandoc.Inlines(n[k]), 'insertion'))
+      elseif n[k] == nil then result:insert(mark_inlines(pandoc.Inlines(o[k]), 'deletion'))
+      else result:insert(diff_meta(o[k], n[k])) end
+    end
+    return result
+  end
+  return n
+end
+
+local function xml_escape(text)
+  return (text:gsub('[&<>"]', { ['&'] = '&amp;', ['<'] = '&lt;', ['>'] = '&gt;', ['"'] = '&quot;' }))
+end
+
+-- Pandoc numbers insertions and deletions separately; Word expects each
+-- revision to have a unique id. Pandoc also cannot track a paragraph mark,
+-- without which accepting or rejecting a whole paragraph leaves it empty.
+local function finish()
+  local file = assert(io.open(input_path, 'rb'))
+  local archive = pandoc.zip.Archive(file:read('a'))
+  file:close()
+  local next_id = 0
+  for _, entry in ipairs(archive.entries) do
+    if entry.path:match('^word/.*%.xml$') then
+      for id in entry:contents():gmatch('w:id="(%d+)"') do
+        next_id = math.max(next_id, tonumber(id))
+      end
+    end
+  end
+  local function revision(tag)
+    next_id = next_id + 1
+    return ('<w:%s w:id="%d" w:author="%s" w:date="%s"'):format(
+      tag, next_id, xml_escape(author), xml_escape(date))
+  end
+  -- Word cannot track a whole equation as a run: it tracks each math run,
+  -- and each math structure through its control properties.
+  local structures = { 'acc', 'bar', 'borderBox', 'box', 'd', 'eqArr', 'f', 'func',
+    'groupChr', 'limLow', 'limUpp', 'm', 'nary', 'phant', 'rad', 'sPre', 'sSub',
+    'sSubSup', 'sSup' }
+  local function track_math(math, tag)
+    local function control()
+      return '<m:ctrlPr>' .. revision(tag) ..
+          '><w:rPr><w:rFonts w:ascii="Cambria Math" w:hAnsi="Cambria Math" /></w:rPr></w:' ..
+          tag .. '></m:ctrlPr>'
+    end
+    math = math:gsub('<m:r>.-</m:r>', function(run)
+      return revision(tag) .. '>' .. run .. '</w:' .. tag .. '>'
+    end)
+    for _, name in ipairs(structures) do
+      local open, pr, close = '<m:' .. name .. '>', '<m:' .. name .. 'Pr>', '</m:' .. name .. 'Pr>'
+      local position = 1
+      while true do
+        local first, last = math:find(open, position, true)
+        if not first then break end
+        local rest = math:sub(last + 1)
+        local empty = rest:match('^<m:' .. name .. 'Pr ?/>')
+        if rest:sub(1, #pr) == pr then
+          local stop = math:find(close, last, true)
+          local properties = math:sub(last + #pr + 1, stop - 1)
+              :gsub('<m:ctrlPr>.-</m:ctrlPr>', ''):gsub('<m:ctrlPr ?/>', '')
+          math = math:sub(1, last) .. pr .. properties .. control() .. math:sub(stop)
+        elseif empty then
+          math = math:sub(1, last) .. pr .. control() .. close .. rest:sub(#empty + 1)
+        else
+          math = math:sub(1, last) .. pr .. control() .. close .. rest
+        end
+        position = last + 1
+      end
+    end
+    return math
+  end
+
+  -- Move tracked equations out of the revision that wraps them.
+  local function track_equations(xml)
+    return (xml:gsub('<w:(%a+) (w:id="%d+" w:author="[^"]*" w:date="[^"]*")>(.-)</w:%1>',
+      function(tag, attributes, content)
+        if (tag ~= 'ins' and tag ~= 'del') or not content:find('<m:oMath', 1, true) then
+          return nil
+        end
+        local pieces, position = {}, 1
+        local function text(piece)
+          if piece:find('%S') then
+            pieces[#pieces + 1] = '<w:' .. tag .. ' ' .. attributes .. '>' .. piece .. '</w:' .. tag .. '>'
+          end
+        end
+        while true do
+          local first, last = content:find('<m:oMathPara>.-</m:oMathPara>', position)
+          local inline_first, inline_last = content:find('<m:oMath>.-</m:oMath>', position)
+          if inline_first and (not first or inline_first < first) then
+            first, last = inline_first, inline_last
+          end
+          if not first then break end
+          text(content:sub(position, first - 1))
+          pieces[#pieces + 1] = track_math(content:sub(first, last), tag)
+          position = last + 1
+        end
+        text(content:sub(position))
+        return table.concat(pieces)
+      end))
+  end
+
+  -- Track the innermost table row around each row bookmark.
+  local function track_rows(xml)
+    local pattern = '<w:bookmarkStart w:id="(%d+)" w:name="' .. row_marker:gsub('%-', '%%-') ..
+        '(%a+)%-%d+" ?/><w:bookmarkEnd w:id="%1" ?/>'
+    while true do
+      local first, last, _, kind = xml:find(pattern)
+      if not first then return xml end
+      xml = xml:sub(1, first - 1) .. xml:sub(last + 1)
+      local tags = {}
+      for position, close in xml:sub(1, first - 1):gmatch('()<(/?)w:tr[ >]') do
+        tags[#tags + 1] = { position, close }
+      end
+      local depth, row = 0, nil
+      for k = #tags, 1, -1 do
+        if tags[k][2] == '/' then
+          depth = depth + 1
+        elseif depth == 0 then
+          row = tags[k][1]
+          break
+        else
+          depth = depth - 1
+        end
+      end
+      if not row then error('row bookmark outside a table row') end
+      local open_end = xml:find('>', row, true)
+      local mark = revision(kind == 'deletion' and 'del' or 'ins') .. ' />'
+      local rest = xml:sub(open_end + 1)
+      if rest:match('^%s*<w:trPr>') then
+        local close = xml:find('</w:trPr>', open_end, true)
+        xml = xml:sub(1, close - 1) .. mark .. xml:sub(close)
+      else
+        xml = xml:sub(1, open_end) .. '<w:trPr>' .. mark .. '</w:trPr>' .. rest
+      end
+    end
+  end
+
+  local function track_paragraph(paragraph)
+    local kind
+    paragraph = paragraph:gsub(
+      '<w:bookmarkStart w:id="(%d+)" w:name="' .. marker:gsub('%-', '%%-') ..
+      '(%a+)%-%d+" ?/><w:bookmarkEnd w:id="%1" ?/>',
+      function(_, k) kind = k; return '' end)
+    if not kind then return paragraph end
+    local mark = revision(kind == 'deletion' and 'del' or 'ins') .. ' />'
+    local tracked, count = paragraph:gsub('<w:pPr>(.-)</w:pPr>', function(properties)
+      if properties:find('<w:rPr>', 1, true) then
+        return '<w:pPr>' .. properties:gsub('<w:rPr>', '<w:rPr>' .. mark, 1) .. '</w:pPr>'
+      end
+      return '<w:pPr>' .. properties .. '<w:rPr>' .. mark .. '</w:rPr></w:pPr>'
+    end, 1)
+    if count == 0 then
+      tracked = paragraph:gsub('^(<w:p[^>]*>)', '%1<w:pPr><w:rPr>' .. mark .. '</w:rPr></w:pPr>', 1)
+    end
+    return tracked
+  end
+  local entries = {}
+  for _, entry in ipairs(archive.entries) do
+    local contents = entry:contents()
+    if entry.path == 'word/document.xml' or entry.path == 'word/footnotes.xml' or
+        entry.path == 'word/endnotes.xml' then
+      contents = track_equations(contents)
+      contents = contents:gsub('<w:(%a+) w:id="%d+" w:author="[^"]*" w:date="[^"]*"', function(tag)
+        if tag == 'ins' or tag == 'del' then return revision(tag) end
+      end)
+      contents = track_rows(contents)
+      contents = contents:gsub('<w:p>.-</w:p>', track_paragraph)
+      contents = contents:gsub('<w:p .-</w:p>', track_paragraph)
+    end
+    entries[#entries + 1] = pandoc.zip.Entry(entry.path, contents, entry.modtime)
+  end
+  local out = assert(io.open(out_path, 'wb'))
+  out:write(pandoc.zip.Archive(entries):bytestring())
+  out:close()
+end
+
+local function merge()
+  local old_doc, new_doc = normalize(read_doc(input_path)), normalize(read_doc(new_path))
+  local doc = pandoc.Pandoc(diff_blocks(old_doc.blocks, new_doc.blocks), new_doc.meta)
+  for _, field in ipairs({ 'title', 'subtitle', 'author', 'date', 'abstract' }) do
+    local o, n = old_doc.meta[field], new_doc.meta[field]
+    if o ~= nil and n ~= nil then
+      doc.meta[field] = diff_meta(o, n)
+    elseif n ~= nil then
+      doc.meta[field] = diff_meta(pandoc.Inlines {}, n)
+    elseif o ~= nil and pandoc.utils.type(o) == 'Inlines' then
+      doc.meta[field] = mark_inlines(o, 'deletion')
+    end
+  end
+  doc = doc:walk {
+    Image = function(image)
+      local hash = image.src:match('^quartodiff%-image:(.*)$')
+      if hash then image.src = images[hash] end
+      return image
+    end,
+  }
+  local out = assert(io.open(out_path, 'wb'))
+  out:write(pandoc.write(doc, 'json'))
+  out:close()
+end
+
+if mode == 'merge' then
+  merge()
+elseif mode == 'finish' then
+  finish()
+else
+  error('unknown mode ' .. tostring(mode))
+end
+LUA
+}
+
+build_docx_diff() {
+    local side dir input name docx old_docx= new_docx= revision_date
+    local author=${revision_author:-quartodiff}
+    for side in old new; do
+        if [[ $side == old ]]; then
+            dir=$old_dir input=$old_document
+        else
+            dir=$new_dir input=$document
+        fi
+        name="quartodiff-${workspace##*.}-$side.docx"
+        cd -- "$dir" || fail 1 "$side-render: cannot enter '$dir'"
+        if [[ -n $(find "$workspace/$side" -name "$name" -print) ]]; then
+            fail 1 "$side-render: Word output '$name' already exists in the checkout"
+        fi
+        run_stage "$side-render" quarto render "./$input" --to "$new_format" --output "$name"
+        docx=$(find_render "$workspace/$side" "$name") ||
+            fail 1 "$side-render: expected one Word output named '$name'"
+        [[ -s "$docx" ]] || fail 1 "$side-render: Word output '$docx' is empty"
+        # Read the rendered document back, keeping paragraph and character
+        # styles, with each revision's images in a directory of its own.
+        run_stage "$side-read" quarto pandoc --from docx+styles --to json \
+            "--extract-media=$build/$side-media" --output "$build/$side.json" "$docx"
+        if [[ $side == old ]]; then old_docx=$docx; else new_docx=$docx; fi
+    done
+
+    # Date the tracked changes with the new commit, so reruns are identical.
+    revision_date=$(TZ=UTC0 git -C "$repo_root" show -s \
+        --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd "$new_commit") ||
+        fail 1 "markup: cannot read the date of commit $new_commit"
+    docx_lua >"$workspace/docxdiff.lua" || fail 1 "markup: cannot write the diff script"
+    run_stage markup quarto pandoc lua "$workspace/docxdiff.lua" merge \
+        "$build/old.json" "$build/new.json" "$build/diff.json" "$author" "$revision_date"
+    # The new render supplies styles, numbering, page setup, headers and footers.
+    run_stage compile quarto pandoc --from json --to docx "--reference-doc=$new_docx" \
+        --output "$build/marked.docx" "$build/diff.json"
+    run_stage track-changes quarto pandoc lua "$workspace/docxdiff.lua" finish \
+        "$build/marked.docx" "$build/diff.docx" "$author" "$revision_date"
+    [[ -f "$build/diff.docx" && ! -L "$build/diff.docx" && -s "$build/diff.docx" ]] ||
+        fail 1 "track-changes: no non-empty diff.docx was produced"
+}
+
+# Link the finished diff into the caller's directory atomically, even if
+# another run has published the same output since preflight.
+publish() {
+    stage=publish
+    publish_dir=$(mktemp -d "$caller_dir/.quartodiff.XXXXXXXX") ||
+        fail 1 "publish: cannot create a staging directory in '$caller_dir'"
+    cp -- "$build/$output_file" "$publish_dir/$output_file" ||
+        fail 1 "publish: cannot stage the completed $output_file"
+    ln "$publish_dir/$output_file" "$caller_dir/" ||
+        fail 1 "publish: cannot create '$output'; any existing output was preserved"
+    printf 'quartodiff: wrote %s\n' "$output"
 }
 
 workspace=
@@ -451,13 +1234,29 @@ figure_dir="quartodiff-${workspace##*.}-figures"
 cd -- "$old_dir" || fail 1 "old-inspect: cannot enter '$old_dir'"
 run_stage old-inspect quarto inspect "./$old_document" "$workspace/old.json"
 run_stage old-format select_format "$workspace/old.json"
-read -r old_format <"$workspace/old-format.log" || fail 1 "old-format: no format was selected"
+read -r old_format old_kind <"$workspace/old-format.log" || fail 1 "old-format: no format was selected"
 cd -- "$new_dir" || fail 1 "new-inspect: cannot enter '$new_dir'"
 run_stage new-inspect quarto inspect "./$document" "$workspace/new.json"
 run_stage new-format select_format "$workspace/new.json"
-read -r new_format <"$workspace/new-format.log" || fail 1 "new-format: no format was selected"
-[[ $old_format == "$new_format" ]] ||
-    fail 1 "format: both revisions must use the same PDF format (old: $old_format, new: $new_format)"
+read -r new_format new_kind <"$workspace/new-format.log" || fail 1 "new-format: no format was selected"
+[[ $old_format == "$new_format" && $old_kind == "$new_kind" ]] ||
+    fail 1 "format: both revisions must use the same format (old: $old_format, new: $new_format)"
+case $new_kind in
+    pdf)
+        [[ -z "$revision_author" ]] ||
+            fail 2 "format: --author applies only to Word diffs; select one with --to docx"
+        require_tools latexdiff latexmk
+        ;;
+    docx) ;;
+    *) fail 1 "format: unrecognised output kind '$new_kind'" ;;
+esac
+check_output "$new_kind"
+
+if [[ $new_kind == docx ]]; then
+    build_docx_diff
+    publish
+    exit 0
+fi
 
 # Quarto names its retained PDF intermediate after the input and replaces
 # TeX-unsafe filename characters with hyphens.
@@ -492,14 +1291,4 @@ run_stage compile env "TEXINPUTS=$build:$new_inputs:${TEXINPUTS-}:" \
     latexmk -norc "$engine_option" -Werror -interaction=nonstopmode -halt-on-error "-outdir=$build" "$diff_tex"
 [[ -f "$build/diff.pdf" && ! -L "$build/diff.pdf" && -s "$build/diff.pdf" ]] ||
     fail 1 "compile: no non-empty diff.pdf was produced"
-
-# Link into the caller's directory atomically, even if another run has
-# published diff.pdf since preflight.
-stage=publish
-publish_dir=$(mktemp -d "$caller_dir/.quartodiff.XXXXXXXX") ||
-    fail 1 "publish: cannot create a staging directory in '$caller_dir'"
-cp -- "$build/diff.pdf" "$publish_dir/diff.pdf" ||
-    fail 1 "publish: cannot stage the completed PDF"
-ln "$publish_dir/diff.pdf" "$caller_dir/" ||
-    fail 1 "publish: cannot create '$output'; any existing output was preserved"
-printf 'quartodiff: wrote %s\n' "$output"
+publish
