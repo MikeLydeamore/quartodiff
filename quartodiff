@@ -1,7 +1,7 @@
 #!/bin/bash
 
 usage() {
-    echo "Usage: quartodiff [--keep-workspace] [--to FORMAT] [--old-path PATH] [--] filename.qmd OLD [NEW]"
+    echo "Usage: quartodiff [--keep-workspace] [--to FORMAT] [--old-path PATH] [--author NAME] [--] filename.qmd OLD [NEW]"
 }
 
 fail() {
@@ -14,6 +14,7 @@ fail() {
 keep_workspace=false
 requested_format=
 old_path=
+revision_author=
 while [[ ${1-} == -* ]]; do
     case $1 in
         -h|--help) usage; exit 0 ;;
@@ -29,6 +30,12 @@ while [[ ${1-} == -* ]]; do
             [[ -n ${2-} ]] || fail 2 "--old-path expects the document's path in OLD"
             [[ -z "$old_path" ]] || fail 2 "--old-path may only be specified once"
             old_path=$2
+            shift 2
+            ;;
+        --author)
+            [[ -n ${2-} ]] || fail 2 "--author expects a name for Word's tracked changes"
+            [[ -z "$revision_author" ]] || fail 2 "--author may only be specified once"
+            revision_author=$2
             shift 2
             ;;
         --) shift; break ;;
@@ -58,7 +65,11 @@ check_output() {
 
 # Without --to the diff is a PDF; a named format is checked once inspected.
 require_tools git quarto perl
-[[ -n "$requested_format" ]] || require_tools latexdiff latexmk
+if [[ -z "$requested_format" ]]; then
+    [[ -z "$revision_author" ]] ||
+        fail 2 "--author applies only to Word diffs; select one with --to docx"
+    require_tools latexdiff latexmk
+fi
 
 caller_dir=$(pwd -P) || fail 1 "preflight: cannot resolve the current directory"
 case $requested_format in
@@ -1142,7 +1153,7 @@ LUA
 
 build_docx_diff() {
     local side dir input name docx old_docx= new_docx= revision_date
-    local author=quartodiff
+    local author=${revision_author:-quartodiff}
     for side in old new; do
         if [[ $side == old ]]; then
             dir=$old_dir input=$old_document
@@ -1231,7 +1242,11 @@ read -r new_format new_kind <"$workspace/new-format.log" || fail 1 "new-format: 
 [[ $old_format == "$new_format" && $old_kind == "$new_kind" ]] ||
     fail 1 "format: both revisions must use the same format (old: $old_format, new: $new_format)"
 case $new_kind in
-    pdf) require_tools latexdiff latexmk ;;
+    pdf)
+        [[ -z "$revision_author" ]] ||
+            fail 2 "format: --author applies only to Word diffs; select one with --to docx"
+        require_tools latexdiff latexmk
+        ;;
     docx) ;;
     *) fail 1 "format: unrecognised output kind '$new_kind'" ;;
 esac

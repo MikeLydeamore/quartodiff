@@ -128,6 +128,8 @@ expect_failure() {
 expect_failure 2 'expected a Quarto document' "$script" "$document"
 expect_failure 2 'expected a Quarto document' "$script" "$document" HEAD~1 HEAD extra
 expect_failure 2 '--to expects a Quarto format name' "$script" --to
+expect_failure 2 '--author expects a name' "$script" --author '' "$document" HEAD~1
+expect_failure 2 '--author applies only to Word diffs' "$script" --author Reviewer "$document" HEAD~1
 mkdir "$scratch/incomplete-path"
 for tool in git quarto latexdiff latexmk; do
     ln -s "$bin/$tool" "$scratch/incomplete-path/$tool"

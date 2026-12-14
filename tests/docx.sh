@@ -144,6 +144,19 @@ perl -MIO::Uncompress::Unzip=unzip -e '
     die "unexpected tracked change\n" if $xml =~ /<w:(?:ins|del) /;
 ' diff.docx
 
+rm diff.docx
+
+# --author names the reviewer of every tracked change.
+"$script" --to docx --author 'Ann & "Bo" <review>' "$document" HEAD~1 > "$fixture/run.log" 2>&1 ||
+    { cat "$fixture/run.log"; exit 1; }
+perl -MIO::Uncompress::Unzip=unzip -e '
+    unzip($ARGV[0] => \my $xml, Name => "word/document.xml") or die;
+    my @authors = $xml =~ /<w:(?:ins|del) w:id="\d+" w:author="([^"]*)"/g;
+    die "no tracked changes\n" unless @authors;
+    $_ eq "Ann &amp; &quot;Bo&quot; &lt;review&gt;" or die "unexpected author $_\n" for @authors;
+' diff.docx
+rm diff.docx
+
 # The diff never overwrites an existing output.
 printf 'existing\n' > diff.docx
 if "$script" --to docx "$document" HEAD~1 > "$fixture/run.log" 2>&1; then

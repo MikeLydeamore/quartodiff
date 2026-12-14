@@ -36,7 +36,7 @@ dependencies: Quarto's bundled Pandoc does the comparison.
 
 ## Usage
 
-`quartodiff [--keep-workspace] [--to FORMAT] [--old-path PATH] filename.qmd OLD [NEW]`
+`quartodiff [--keep-workspace] [--to FORMAT] [--old-path PATH] [--author NAME] filename.qmd OLD [NEW]`
 
 Use Git revisions such as `HEAD~1`, branch names, tags, or commit hashes.
 `NEW` defaults to the commit checked out when you start the command, even
@@ -110,7 +110,10 @@ configures Word formats needs `--to`. Both revisions are rendered with the
 selected format and read back with Pandoc's Word reader. The rendered
 documents are compared block by block and word by word, and each
 difference becomes a Word tracked change attributed to `quartodiff` and
-dated with the new commit. Review them in Word's Review pane: accepting
+dated with the new commit. Pass `--author NAME` to attribute the changes
+to another name, such as `--author "Revision 2"`; Word shows it in the
+Review pane and colours changes by author. Every change in one diff has
+the same author. Review them in Word's Review pane: accepting
 every change gives the text of the new render, and rejecting every change
 gives the text of the old one.
 
