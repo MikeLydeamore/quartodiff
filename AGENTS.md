@@ -33,9 +33,8 @@ project, as a PDF or a Word document. That does not imply support for
 whole-project output, every PDF or Word format, or every execution mode.
 Word diffs compare what Pandoc can read back from the rendered `.docx`;
 formatting-only changes and content it cannot read are documented
-limitations. Define the expected
-behaviour before expanding scope, and keep open design questions and
-priorities in GitHub issues.
+limitations. Define the expected behaviour before expanding scope, and keep
+open design questions and priorities in GitHub issues.
 
 ## Pull requests and validation
 
