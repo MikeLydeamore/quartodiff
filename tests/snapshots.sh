@@ -136,6 +136,20 @@ grep -Fq -- "'docs/local.txt' is missing from commit $old_commit" "$fixture/outp
 [[ ! -e diff.pdf ]] || false
 [[ -z $(ls -A "$TMPDIR") ]] || false
 
+# Rename and move the document in a commit built without touching the
+# caller's index or files. Quarto names each retained TeX after its input.
+renamed="chapters/final report.qmd"
+renamed_blob=$(printf '%s\n\n%s\n' "Renamed prose." '{{< include ../docs/_shared.qmd >}}' |
+    git hash-object -w --stdin)
+export GIT_INDEX_FILE="$fixture/rename-index"
+git read-tree "$new_commit"
+git update-index --force-remove -- "$document"
+git update-index --add --cacheinfo "100644,$renamed_blob,$renamed"
+rename_commit=$(git commit-tree -p "$new_commit" -m rename "$(git write-tree)")
+unset GIT_INDEX_FILE
+run_diff "$old_commit" "$rename_commit" "Original" "Renamed" \
+    --old-path "$document" "$renamed" baseline "$rename_commit"
+
 mv docs "$fixture/caller-docs"
 run_diff "$old_commit" "$cross_commit" "Original" "Alternate" "$document" baseline another-branch
 

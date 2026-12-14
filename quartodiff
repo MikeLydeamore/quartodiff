@@ -1,7 +1,7 @@
 #!/bin/bash
 
 usage() {
-    echo "Usage: quartodiff [--keep-workspace] [--to FORMAT] [--] filename.qmd OLD [NEW]"
+    echo "Usage: quartodiff [--keep-workspace] [--to FORMAT] [--old-path PATH] [--] filename.qmd OLD [NEW]"
 }
 
 fail() {
@@ -13,6 +13,7 @@ fail() {
 
 keep_workspace=false
 requested_format=
+old_path=
 while [[ ${1-} == -* ]]; do
     case $1 in
         -h|--help) usage; exit 0 ;;
@@ -22,6 +23,12 @@ while [[ ${1-} == -* ]]; do
                 fail 2 "--to expects a Quarto format name"
             [[ -z "$requested_format" ]] || fail 2 "--to may only be specified once"
             requested_format=$2
+            shift 2
+            ;;
+        --old-path)
+            [[ -n ${2-} ]] || fail 2 "--old-path expects the document's path in OLD"
+            [[ -z "$old_path" ]] || fail 2 "--old-path may only be specified once"
+            old_path=$2
             shift 2
             ;;
         --) shift; break ;;
@@ -43,47 +50,98 @@ if [[ -e "$output" || -L "$output" ]]; then
     fail 1 "preflight: output already exists at '$output'"
 fi
 
-if source_dir=$(cd -- "$(dirname -- "$1")" 2>/dev/null && pwd -P); then
-    path="${source_dir%/}/$(basename -- "$1")"
-    repo_start=$source_dir
-else
-    case "$1" in
-        /*) path=$1 ;;
-        *) path="$caller_dir/$1" ;;
-    esac
+repo_start=$(cd -- "$(dirname -- "$1")" 2>/dev/null && pwd -P) ||
     repo_start=$caller_dir
-fi
 repo_root=$(git -C "$repo_start" rev-parse --show-toplevel) ||
     fail 1 "preflight: '$1' must be in a Git working tree"
 
-normalized=
-path+=/
-while [[ -n "$path" ]]; do
-    component=${path%%/*}
-    path=${path#*/}
-    case "$component" in
-        ''|.) ;;
-        ..) normalized=${normalized%/*} ;;
-        *) normalized+="/$component" ;;
+# Print the repository-relative path of $1, read like Git reads a path:
+# relative to the caller's directory, through any existing directories.
+repo_path() {
+    local arg=$1 dir path component normalized=
+    if dir=$(cd -- "$(dirname -- "$arg")" 2>/dev/null && pwd -P); then
+        path="${dir%/}/$(basename -- "$arg")"
+    else
+        case "$arg" in
+            /*) path=$arg ;;
+            *) path="$caller_dir/$arg" ;;
+        esac
+    fi
+    path+=/
+    while [[ -n "$path" ]]; do
+        component=${path%%/*}
+        path=${path#*/}
+        case "$component" in
+            ''|.) ;;
+            ..) normalized=${normalized%/*} ;;
+            *) normalized+="/$component" ;;
+        esac
+    done
+    case "$normalized" in
+        "${repo_root%/}/"*) printf '%s\n' "${normalized#"${repo_root%/}/"}" ;;
+        *) return 1 ;;
     esac
-done
-case "$normalized" in
-    "${repo_root%/}/"*) relative_document=${normalized#"${repo_root%/}/"} ;;
-    *) fail 1 "preflight: '$1' is outside the Git working tree" ;;
-esac
+}
+
+# The directory part of a repository-relative path, as "" or "/dir".
+path_dir() {
+    case "$1" in
+        */*) printf '/%s\n' "${1%/*}" ;;
+        *) printf '\n' ;;
+    esac
+}
+
+relative_document=$(repo_path "$1") ||
+    fail 1 "preflight: '$1' is outside the Git working tree"
 document=${relative_document##*/}
-document_dir=${normalized%/*}
-document_dir=${document_dir#"${repo_root%/}"}
+document_dir=$(path_dir "$relative_document")
+if [[ -n "$old_path" ]]; then
+    old_relative_document=$(repo_path "$old_path") ||
+        fail 1 "preflight: --old-path '$old_path' is outside the Git working tree"
+else
+    old_relative_document=$relative_document
+fi
+old_document=${old_relative_document##*/}
+old_document_dir=$(path_dir "$old_relative_document")
 
 old_commit=$(git -C "$repo_root" rev-parse --verify --end-of-options "$2^{commit}") ||
     fail 1 "preflight: '$2' does not resolve to a commit"
 new_ref=${3-HEAD}
 new_commit=$(git -C "$repo_root" rev-parse --verify --end-of-options "$new_ref^{commit}") ||
     fail 1 "preflight: '$new_ref' does not resolve to a commit"
-for commit in "$old_commit" "$new_commit"; do
-    [[ $(git -C "$repo_root" cat-file -t "$commit:$relative_document" 2>/dev/null) == blob ]] ||
-        fail 1 "preflight: '$relative_document' is missing from commit $commit"
-done
+has_document() {
+    [[ $(git -C "$repo_root" cat-file -t "$1:$2" 2>/dev/null) == blob ]]
+}
+
+# Print what Git's rename detection says the new document was called in OLD.
+renamed_from() {
+    local status from to
+    git -C "$repo_root" diff --no-ext-diff --no-textconv --find-renames \
+        --diff-filter=R --name-status -z "$old_commit" "$new_commit" 2>/dev/null |
+        while IFS= read -r -d '' status && IFS= read -r -d '' from &&
+            IFS= read -r -d '' to; do
+            [[ $to == "$relative_document" ]] && printf '%s\n' "$from"
+        done
+}
+
+if ! has_document "$old_commit" "$old_relative_document"; then
+    if [[ -n "$old_path" ]]; then
+        fail 1 "preflight: --old-path '$old_relative_document' is missing from commit $old_commit"
+    fi
+    hint= previous=
+    if has_document "$new_commit" "$relative_document"; then
+        previous=$(renamed_from)
+    fi
+    if [[ -n "$previous" ]]; then
+        # Suggest the old path relative to where the user ran the command.
+        previous=$(perl -MFile::Spec -e 'print File::Spec->abs2rel(@ARGV)' \
+            "${repo_root%/}/$previous" "$caller_dir")
+        hint="; Git reports it was renamed from '$previous', so rerun with --old-path $(printf '%q' "$previous")"
+    fi
+    fail 1 "preflight: '$relative_document' is missing from commit $old_commit$hint"
+fi
+has_document "$new_commit" "$relative_document" ||
+    fail 1 "preflight: '$relative_document' is missing from commit $new_commit"
 
 # Git hooks can export repository-specific paths. Keep those paths out of
 # the private checkouts and any subprocesses that run inside them.
@@ -343,12 +401,12 @@ PERL
 }
 
 render_snapshot() {
-    local root=$1 format=$2 output_name=$3
+    local root=$1 format=$2 output_name=$3 input=$4
     # Quarto PDF renders can need files beside the input or at the project
     # root, including classes, styles and bibliography databases.
     env "TEXINPUTS=$PWD:$root:${TEXINPUTS-}:" \
         "BIBINPUTS=$PWD:$root:${BIBINPUTS-}:" "BSTINPUTS=$PWD:$root:${BSTINPUTS-}:" \
-        quarto render "./$document" --to "$format" --output "$output_name" \
+        quarto render "./$input" --to "$format" --output "$output_name" \
         -M keep-tex:true -M latex-clean:false
 }
 
@@ -385,13 +443,13 @@ run_stage clone git clone --quiet --no-checkout -- "$repo_root" "$workspace/new"
 run_stage old-checkout git -C "$workspace/new" -c core.hooksPath=/dev/null worktree add --quiet --detach "$workspace/old" "$old_commit"
 run_stage new-checkout git -C "$workspace/new" -c core.hooksPath=/dev/null checkout --quiet --detach "$new_commit"
 
-old_dir="$workspace/old$document_dir"
+old_dir="$workspace/old$old_document_dir"
 new_dir="$workspace/new$document_dir"
 diff_tex="$build/diff.tex"
 figure_dir="quartodiff-${workspace##*.}-figures"
 
 cd -- "$old_dir" || fail 1 "old-inspect: cannot enter '$old_dir'"
-run_stage old-inspect quarto inspect "./$document" "$workspace/old.json"
+run_stage old-inspect quarto inspect "./$old_document" "$workspace/old.json"
 run_stage old-format select_format "$workspace/old.json"
 read -r old_format <"$workspace/old-format.log" || fail 1 "old-format: no format was selected"
 cd -- "$new_dir" || fail 1 "new-inspect: cannot enter '$new_dir'"
@@ -403,20 +461,24 @@ read -r new_format <"$workspace/new-format.log" || fail 1 "new-format: no format
 
 # Quarto names its retained PDF intermediate after the input and replaces
 # TeX-unsafe filename characters with hyphens.
-tex_stem=$(printf '%s' "${document%.*}" | perl -pe 's{[ <>()|:&;#?*\x27\\/]}{-}g')
-old_tex="$old_dir/$tex_stem.tex"
-new_tex="$new_dir/$tex_stem.tex"
+tex_stem() {
+    printf '%s' "${1%.*}" | perl -pe 's{[ <>()|:&;#?*\x27\\/]}{-}g'
+}
+old_tex="$old_dir/$(tex_stem "$old_document").tex"
+new_tex="$new_dir/$(tex_stem "$document").tex"
 cd -- "$old_dir" || fail 1 "old-render: cannot enter '$old_dir'"
 [[ ! -e "$old_tex" && ! -L "$old_tex" ]] ||
     fail 1 "old-render: TeX output would overwrite '$old_tex'"
-run_stage old-render render_snapshot "$workspace/old" "$old_format" "quartodiff-${workspace##*.}-old.pdf"
+run_stage old-render render_snapshot "$workspace/old" "$old_format" "quartodiff-${workspace##*.}-old.pdf" \
+    "$old_document"
 [[ -f "$old_tex" && ! -L "$old_tex" && -s "$old_tex" ]] ||
     fail 1 "old-render: expected retained TeX at '$old_tex'"
 
 cd -- "$new_dir" || fail 1 "new-render: cannot enter '$new_dir'"
 [[ ! -e "$new_tex" && ! -L "$new_tex" ]] ||
     fail 1 "new-render: TeX output would overwrite '$new_tex'"
-run_stage new-render render_snapshot "$workspace/new" "$new_format" "quartodiff-${workspace##*.}-new.pdf"
+run_stage new-render render_snapshot "$workspace/new" "$new_format" "quartodiff-${workspace##*.}-new.pdf" \
+    "$document"
 [[ -f "$new_tex" && ! -L "$new_tex" && -s "$new_tex" ]] ||
     fail 1 "new-render: expected retained TeX at '$new_tex'"
 engine_option=$(rendered_engine "${new_tex%.tex}.log") || exit "$?"

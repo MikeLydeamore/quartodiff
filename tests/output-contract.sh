@@ -26,7 +26,12 @@ STUB
 cat >"$bin/quarto" <<'STUB'
 #!/bin/bash
 set -eu
-[[ $2 == './paper draft.qmd' && -f $2 ]] || exit 91
+case $2 in
+    './paper draft.qmd'|'./final paper.qmd') [[ -f $2 ]] || exit 91 ;;
+    *) exit 91 ;;
+esac
+stem=$(basename "$2" .qmd)
+stem=${stem// /-}
 if [[ $1 == inspect ]]; then
     [[ $# == 3 ]] || exit 91
     printf '%s\n' '{"formats":{"pdf":{"identifier":{"base-format":"pdf"},"pandoc":{"to":"pdf"},"render":{"output-ext":"pdf"}}}}' >"$3"
@@ -42,8 +47,8 @@ esac
 [[ $(cat "$2") == "$expected" ]] || exit 93
 [[ ${FAIL_STAGE-} != "$stage" ]] || exit 25
 [[ ${FAIL_STAGE-} != "$stage-missing-tex" ]] || exit 0
-printf '%s\n' "$expected" >paper-draft.tex
-printf '%s\n' 'This is pdfTeX, stub' >paper-draft.log
+printf '%s\n' "$expected" >"$stem.tex"
+printf '%s\n' 'This is pdfTeX, stub' >"$stem.log"
 if [[ $expected == new && ${FAIL_STAGE-} != missing-figure ]]; then
     touch 'generated figure.pdf'
 fi
@@ -216,4 +221,21 @@ esac
 [[ $(cat diff.pdf) == "$winner" ]] || false
 rm diff.pdf
 assert_clean
+
+# A renamed and moved document needs its OLD path. When Git detects the
+# rename (here, across the commit that only moved it), preflight suggests it.
+renamed='moved/final paper.qmd'
+mkdir moved
+"$REAL_GIT" mv -- "$document" "$renamed"
+"$REAL_GIT" commit -qm rename
+expect_failure 1 "renamed from '$document', so rerun with --old-path docs\\ with\\ spaces/paper\\ draft.qmd" \
+    "$script" "$renamed" HEAD~1
+expect_failure 1 "--old-path 'nonexistent.qmd' is missing from commit" \
+    "$script" --old-path nonexistent.qmd "$renamed" HEAD~2
+expect_failure 2 "--old-path may only be specified once" \
+    "$script" --old-path "$document" --old-path "$document" "$renamed" HEAD~2
+(cd moved && "$script" --old-path "../$document" "final paper.qmd" HEAD~2)
+[[ $(cat "moved/diff.pdf") == 'completed PDF' ]] || false
+rm moved/diff.pdf
+! compgen -G "$TMPDIR/quartodiff.*" >/dev/null
 echo 'Output contract passed'
