@@ -20,8 +20,9 @@ the review PDF.
 
 ## Scope
 
-The current CLI compares one `.qmd` at the same path in two commits, including
-a document inside a project. That does not imply support for whole-project
+The current CLI compares one `.qmd` in two commits, at the same path or at an
+explicit `--old-path` in the old commit, including a document inside a
+project. That does not imply support for whole-project
 output, every PDF format, or every execution mode. Define the expected
 behaviour before expanding scope, and keep open design questions and
 priorities in GitHub issues.

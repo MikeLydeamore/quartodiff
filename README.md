@@ -17,12 +17,16 @@ its packages, BibTeX for natbib, or Biber for biblatex.
 
 ## Usage
 
-`quartodiff [--keep-workspace] [--to FORMAT] filename.qmd OLD [NEW]`
+`quartodiff [--keep-workspace] [--to FORMAT] [--old-path PATH] filename.qmd OLD [NEW]`
 
 Use Git revisions such as `HEAD~1`, branch names, tags, or commit hashes.
 `NEW` defaults to the commit checked out when you start the command, even
-with detached HEAD. The document must exist at the same path in both
-commits. Quote paths containing spaces. Each revision is rendered in a
+with detached HEAD. The document must exist at the given path in `NEW`. If it had a
+different name or folder in `OLD`, pass that path with `--old-path`;
+like `filename.qmd`, it is read relative to your current directory. When
+the document is missing from `OLD`, quartodiff asks Git whether it was
+renamed and suggests the `--old-path` to use; it does not follow renames
+by itself. Quote paths containing spaces. Each revision is rendered in a
 private checkout; your working tree and index stay intact, and
 uncommitted changes are excluded. Only compare revisions you trust:
 Quarto can execute their code with your usual permissions.
